@@ -72,6 +72,9 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 #[derive(Serialize, Deserialize)]
 enum Request {
     Campaign,
+    BeginReads(usize),
+    DirectReads(usize),
+    PollReads(Vec<u64>),
     Propose(Vec<u8>),
     DirectPropose(Vec<u8>),
     CloseDirectPeers,
@@ -96,6 +99,9 @@ enum Request {
     WitnessVoting(bool),
     ForceCampaign,
 }
+
+const READ_BENCHMARK_VALUE: [u8; 4096] = [42; 4096];
+
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct SnapshotRestoreSample {
     restores: usize,
@@ -104,6 +110,10 @@ struct SnapshotRestoreSample {
 
 #[derive(Serialize, Deserialize)]
 struct Reply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reads: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_read_traffic: Option<(usize, usize)>,
     packets: Vec<(u64, Vec<u8>)>,
     applied: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -459,6 +469,7 @@ fn peer_transport_child() {
             options,
             PeerTuning {
                 election_tick: 1000 / tick_ms,
+                max_pending_reads: benchmark_read_width(),
                 heartbeat_tick: 200 / tick_ms,
                 wal_preallocate_bytes,
                 wal_zero_fill_bytes,
@@ -535,7 +546,8 @@ fn peer_transport_child() {
                 _ => 0,
             };
             let write = direct_count != 0;
-            let direct = write || matches!(&request, Request::DirectTick);
+            let direct_read = matches!(&request, Request::DirectReads(_));
+            let direct = write || direct_read || matches!(&request, Request::DirectTick);
             if write && !peer.is_leader() {
                 send_frame(&mut stream, Some(WRITE_NOT_LEADER), &[]);
                 continue;
@@ -561,8 +573,19 @@ fn peer_transport_child() {
             let before = ALLOCATIONS.get();
             let mut measured_allocations = None;
             let mut checkpoint_bytes = None;
+            let mut reads = Vec::new();
             match request {
                 Request::Campaign => peer.campaign().unwrap(),
+                Request::BeginReads(count) | Request::DirectReads(count) => {
+                    reads.extend((0..count).map(|_| peer.begin_read().unwrap()));
+                }
+                Request::PollReads(tokens) => {
+                    reads.extend(
+                        tokens
+                            .into_iter()
+                            .filter(|token| peer.poll_read(*token).unwrap()),
+                    );
+                }
                 Request::StartProcessAllocations | Request::StopProcessAllocations => {
                     measured_allocations = Some(set_process_allocation_window(matches!(
                         request,
@@ -666,7 +689,7 @@ fn peer_transport_child() {
             let ready_finished = direct.then(Instant::now);
             let mut post_ready_us = 0;
             let direct_traffic = direct.then(|| {
-                assert!(binary, "direct writes require two binary replies");
+                assert!(!write || binary, "direct writes require two binary replies");
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
                 let mut traffic = ReplicationTraffic::default();
                 let mut acknowledged = !write;
@@ -732,6 +755,10 @@ fn peer_transport_child() {
                 assert!(acknowledged && (!write || applied.len() == applied_before + direct_count));
                 (traffic.packets, traffic.encoded_bytes)
             });
+            if direct_read {
+                assert!(reads.iter().all(|token| peer.poll_read(*token).unwrap()));
+                assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
+            }
             if !inspect {
                 let after = ALLOCATIONS.get();
                 peer_allocations.calls += after.calls - before.calls;
@@ -757,6 +784,8 @@ fn peer_transport_child() {
             send(
                 &mut stream,
                 &Reply {
+                    reads,
+                    direct_read_traffic: direct_traffic.filter(|_| direct_read),
                     packets,
                     applied: if let Some(range) = inspect_range {
                         applied[range].to_vec()
@@ -917,6 +946,8 @@ impl Voter {
                 return self.with_connection(|stream| {
                     let reply = exchange_binary(stream, tag, bytes);
                     Reply {
+                        reads: Vec::new(),
+                        direct_read_traffic: None,
                         packets: reply
                             .packets
                             .into_iter()
@@ -2308,4 +2339,103 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
             assert!(grouped_allocations.requested_bytes <= receive_allocations.requested_bytes);
         }
     }
+}
+
+#[test]
+#[ignore = "run explicitly to measure five-voter read-index batches"]
+fn five_voter_read_index_measurements() {
+    let width = benchmark_read_width();
+    let directory = tempfile::tempdir().unwrap();
+    let voters: Vec<_> = (1..=5)
+        .map(|id| Voter::start(directory.path(), id, 5))
+        .collect();
+    let leader = &voters[0];
+    deliver(&voters, leader.request(Request::Campaign).packets);
+    let seeded = vec![READ_BENCHMARK_VALUE.to_vec()];
+    deliver(
+        &voters,
+        leader.request(Request::Propose(seeded[0].clone())).packets,
+    );
+    let before: Vec<_> = voters
+        .iter()
+        .map(|voter| {
+            let reply = voter.request(Request::Inspect);
+            assert_eq!(reply.applied, seeded);
+            reply.logical_wal_bytes.unwrap()
+        })
+        .collect();
+    let request = leader.request(Request::BeginReads(width));
+    assert!(leader
+        .request(Request::PollReads(request.reads.clone()))
+        .reads
+        .is_empty());
+    deliver(&voters, request.packets);
+    assert_eq!(
+        leader
+            .request(Request::PollReads(request.reads.clone()))
+            .reads,
+        request.reads
+    );
+    let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
+    if measure_allocations {
+        for voter in &voters {
+            voter.request(Request::StartProcessAllocations);
+        }
+    }
+    for voter in &voters[1..] {
+        voter.connection.borrow_mut().take();
+    }
+    let mut times = Vec::new();
+    let mut packets = 0;
+    let mut bytes = 0;
+    report_benchmark_boundary("workload", "start");
+    for _ in 0..2048 / width {
+        let start = Instant::now();
+        let reply = leader.request(Request::DirectReads(width));
+        assert_eq!(reply.reads.len(), width);
+        times.push(start.elapsed());
+        let (packet_count, byte_count) = reply.direct_read_traffic.unwrap();
+        packets += packet_count;
+        bytes += byte_count;
+    }
+    report_benchmark_boundary("workload", "end");
+    leader.request(Request::CloseDirectPeers);
+    if measure_allocations {
+        let mut totals = PeerAllocations::default();
+        for voter in &voters {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            totals.calls += sample.calls;
+            totals.requested_bytes += sample.requested_bytes;
+        }
+        println!(
+            "read_allocation_calls={} read_allocation_bytes={}",
+            totals.calls, totals.requested_bytes
+        );
+    }
+    for (voter, prior) in voters.iter().zip(before) {
+        assert_eq!(
+            voter.request(Request::Inspect).logical_wal_bytes.unwrap(),
+            prior
+        );
+    }
+    times.sort_unstable();
+    println!(
+        "read_sets={} reads={} p99_us={} voter_packets={packets} voter_bytes={bytes} wal_growth=0",
+        times.len(),
+        times.len() * width,
+        times[(times.len() * 99).div_ceil(100) - 1].as_micros()
+    );
+}
+
+fn benchmark_read_width() -> usize {
+    std::env::var("MATRIXRAFT_BENCH_READ_SET_WIDTH").map_or(1, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|width| matches!(width, 1 | 16))
+            .expect("MATRIXRAFT_BENCH_READ_SET_WIDTH must be 1 or 16")
+    })
 }
