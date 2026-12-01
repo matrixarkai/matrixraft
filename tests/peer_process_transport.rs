@@ -178,6 +178,7 @@ struct DirectGroup {
     entries: Vec<Vec<u8>>,
 }
 const COMMITTED_WRITE: u8 = 0x83;
+const CONFIRMED_READ: u8 = 0x86;
 const WRITE_NOT_LEADER: u8 = 0x84;
 
 #[derive(prost::Message)]
@@ -706,6 +707,7 @@ fn peer_transport_child() {
                             .all(|token| peer.poll_read(*token).unwrap()));
                         assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
                         read_quorum_us = Some(ready_started.unwrap().elapsed().as_micros());
+                        send_frame(&mut stream, Some(CONFIRMED_READ), &[]);
                     }
                     if !acknowledged && applied.len() == applied_before + direct_count {
                         post_ready_us = ready_finished.unwrap().elapsed().as_micros() as u64;
@@ -1000,6 +1002,18 @@ impl Voter {
     ) -> (QuorumMeasurement, ReplicationTraffic) {
         self.try_direct_write(entries, grouped)
             .expect("direct write was sent to a non-leader")
+    }
+
+    fn direct_read(&self, width: usize) -> (Duration, Duration, Reply) {
+        self.with_connection(|stream| {
+            let started = Instant::now();
+            send(stream, &Request::DirectReads(width));
+            let ack = receive_frame(stream).expect("leader closed before confirming reads");
+            let acknowledged = started.elapsed();
+            assert_eq!(ack, [CONFIRMED_READ]);
+            let reply = receive(stream);
+            (acknowledged, started.elapsed(), reply)
+        })
     }
 
     fn try_direct_write(
@@ -2404,14 +2418,16 @@ fn five_voter_read_index_measurements() {
     }
     let mut times = Vec::new();
     let mut quorum_times = Vec::new();
+    let mut client_times = Vec::new();
     let mut packets = 0;
     let mut bytes = 0;
     report_benchmark_boundary("workload", "start");
     for _ in 0..2048 / width {
-        let start = Instant::now();
-        let reply = leader.request(Request::DirectReads(width));
+        let (acknowledged, settled, reply) = leader.direct_read(width);
         assert_eq!(reply.reads.len(), width);
-        times.push(start.elapsed());
+        assert!(acknowledged <= settled);
+        times.push(settled);
+        client_times.push(acknowledged);
         quorum_times.push(reply.read_quorum_us.unwrap());
         let (packet_count, byte_count) = reply.direct_read_traffic.unwrap();
         packets += packet_count;
@@ -2442,6 +2458,7 @@ fn five_voter_read_index_measurements() {
     }
     times.sort_unstable();
     quorum_times.sort_unstable();
+    client_times.sort_unstable();
     let p99 = (times.len() * 99).div_ceil(100) - 1;
     println!(
         "read_sets={} reads={} p99_us={} voter_packets={packets} voter_bytes={bytes} wal_growth=0",
@@ -2450,6 +2467,7 @@ fn five_voter_read_index_measurements() {
         times[p99].as_micros()
     );
     println!("read_quorum_p99_us={}", quorum_times[p99]);
+    println!("read_client_p99_us={}", client_times[p99].as_micros());
 }
 
 fn benchmark_read_width() -> usize {
