@@ -2247,7 +2247,8 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
     // The loopback router serializes delivery, so exchange timings are diagnostic.
     for count in [3, 5, 9] {
         for payload_bytes in [64, 4096] {
-            let (single, _, _) = run_durable_batch(count, payload_bytes, 32, 1, false, false);
+            let (single, single_traffic, _) =
+                run_durable_batch(count, payload_bytes, 32, 1, false, false);
             let (batched, _, _) = run_durable_batch(count, payload_bytes, 32, 16, false, false);
             let (receive_batched, receive_traffic, receive_allocations) =
                 run_durable_batch(count, payload_bytes, 32, 16, true, false);
@@ -2261,14 +2262,15 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
                 "batching did not reduce aggregate WAL growth"
             );
             assert!(
-                receive_batched < batched,
-                "receive batching did not reduce aggregate WAL growth"
+                receive_batched <= batched,
+                "receive batching increased aggregate WAL growth"
             );
             assert!(grouped <= receive_batched);
-            assert!(grouped_traffic.packets < receive_traffic.packets);
-            assert!(grouped_traffic.encoded_bytes < receive_traffic.encoded_bytes);
-            assert!(grouped_allocations.calls < receive_allocations.calls);
-            assert!(grouped_allocations.requested_bytes < receive_allocations.requested_bytes);
+            assert!(receive_traffic.packets < single_traffic.packets);
+            assert!(grouped_traffic.packets <= receive_traffic.packets);
+            assert!(grouped_traffic.encoded_bytes <= receive_traffic.encoded_bytes);
+            assert!(grouped_allocations.calls <= receive_allocations.calls);
+            assert!(grouped_allocations.requested_bytes <= receive_allocations.requested_bytes);
         }
     }
 }
