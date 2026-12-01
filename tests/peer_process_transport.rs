@@ -84,6 +84,7 @@ enum Request {
     Step(Vec<u8>),
     StepBatch(Vec<Vec<u8>>),
     Inspect,
+    InspectRange { start: usize, end: usize },
     AppliedCount,
     CreateCheckpoint { compress: bool, file_backed: bool },
     SuppressDirectVoter(Option<u64>),
@@ -519,7 +520,11 @@ fn peer_transport_child() {
             } else {
                 serde_json::from_slice(&frame).unwrap()
             };
-            let inspect = matches!(&request, Request::Inspect);
+            let inspect_range = match &request {
+                Request::InspectRange { start, end } => Some(*start..*end),
+                _ => None,
+            };
+            let inspect = matches!(&request, Request::Inspect) || inspect_range.is_some();
             let inspect_count = matches!(&request, Request::AppliedCount);
             let direct_count = match &request {
                 Request::DirectPropose(_) => 1,
@@ -623,7 +628,7 @@ fn peer_transport_child() {
                         peer.checkpoint(payload).unwrap();
                     }
                 }
-                Request::Inspect | Request::AppliedCount => {}
+                Request::Inspect | Request::InspectRange { .. } | Request::AppliedCount => {}
                 Request::Tick | Request::DirectTick => peer.tick().unwrap(),
                 Request::AddWitness(id) => {
                     peer.propose_membership_auto(MembershipChange::AddWitness(id))
@@ -753,7 +758,13 @@ fn peer_transport_child() {
                 &mut stream,
                 &Reply {
                     packets,
-                    applied: if inspect { applied.clone() } else { Vec::new() },
+                    applied: if let Some(range) = inspect_range {
+                        applied[range].to_vec()
+                    } else if inspect {
+                        applied.clone()
+                    } else {
+                        Vec::new()
+                    },
                     allocations: measured_allocations.or(inspect.then_some(peer_allocations)),
                     logical_wal_bytes: inspect.then(|| peer.persisted_wal_bytes().unwrap()),
                     applied_count: inspect_count.then_some(applied.len()),
@@ -1738,6 +1749,23 @@ fn report_benchmark_boundary(phase: &str, boundary: &str) {
     }
 }
 
+fn assert_application_history(voter: &Voter, expected: &[Vec<u8>]) {
+    // Keep each JSON response below the frame limit, including byte escaping.
+    const CHECK_SIZE: usize = 128;
+    assert_eq!(
+        voter.request(Request::AppliedCount).applied_count,
+        Some(expected.len())
+    );
+    for (batch, entries) in expected.chunks(CHECK_SIZE).enumerate() {
+        let start = batch * CHECK_SIZE;
+        let end = start + entries.len();
+        assert_eq!(
+            voter.request(Request::InspectRange { start, end }).applied,
+            entries
+        );
+    }
+}
+
 fn run_durable_batch(
     count: u64,
     payload_bytes: usize,
@@ -1868,8 +1896,8 @@ fn run_durable_batch(
     let mut allocations = PeerAllocations::default();
     let mut growth = 0;
     for (voter, initial) in voters.iter().zip(before) {
-        let reply = voter.request(Request::Inspect);
-        assert_eq!(reply.applied, expected);
+        let reply = voter.request(Request::InspectRange { start: 0, end: 0 });
+        assert_application_history(voter, &expected);
         growth += reply.logical_wal_bytes.unwrap() - initial.logical_wal_bytes.unwrap();
         let before = initial.allocations.unwrap();
         let after = reply.allocations.unwrap();
@@ -1881,7 +1909,7 @@ fn run_durable_batch(
     drop(voters);
     let recovered = start();
     for voter in &recovered {
-        assert_eq!(voter.request(Request::Inspect).applied, expected);
+        assert_application_history(voter, &expected);
     }
     exchange_times.sort_unstable();
     if direct {
@@ -2239,7 +2267,14 @@ fn five_voter_grouped_write_measurements() {
 #[test]
 #[ignore = "run explicitly to measure coalesced independent five-voter writes"]
 fn five_voter_coalesced_write_measurements() {
-    run_durable_batch(5, five_voter_payload_bytes(), 512, 16, true, false);
+    let sets = std::env::var("MATRIXRAFT_BENCH_WRITE_SETS").map_or(32, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|sets| (1..=256).contains(sets))
+            .expect("MATRIXRAFT_BENCH_WRITE_SETS must be between 1 and 256")
+    });
+    run_durable_batch(5, five_voter_payload_bytes(), sets * 16, 16, true, false);
 }
 
 #[test]
