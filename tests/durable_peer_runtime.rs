@@ -2601,7 +2601,7 @@ fn proposal_group_limits_and_uncommitted_backpressure_preserve_positions() {
 }
 
 #[test]
-fn grouped_proposals_reduce_append_packet_overhead() {
+fn independent_and_grouped_proposals_share_append_packet_overhead() {
     let mut costs = Vec::new();
     for grouped in [false, true] {
         let dir = Directory::new();
@@ -2625,8 +2625,8 @@ fn grouped_proposals_reduce_append_packet_overhead() {
         ));
     }
     println!("individual={:?} grouped={:?}", costs[0], costs[1]);
-    assert!(costs[1].0 < costs[0].0);
-    assert!(costs[1].1 < costs[0].1);
+    assert_eq!(costs[0].0, 2, "one append per follower");
+    assert_eq!(costs[1], costs[0]);
 }
 
 #[test]
