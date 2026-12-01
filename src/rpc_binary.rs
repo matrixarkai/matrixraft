@@ -368,12 +368,21 @@ fn snapshot_state_from_wire(value: i32) -> Result<SnapshotState, RaftError> {
 
 impl From<&AppendEntriesRequest> for AppendEntriesRequestProto {
     fn from(value: &AppendEntriesRequest) -> Self {
+        Self::with_entries(
+            value,
+            value.entries.iter().map(LogEntryProto::from).collect(),
+        )
+    }
+}
+
+impl AppendEntriesRequestProto {
+    fn with_entries(value: &AppendEntriesRequest, entries: Vec<LogEntryProto>) -> Self {
         Self {
             group_id: value.group_id,
             term: value.term,
             leader_id: value.leader_id,
             prev_log_id: value.prev_log_id.as_ref().map(LogIdProto::from),
-            entries: value.entries.iter().map(LogEntryProto::from).collect(),
+            entries,
             leader_commit: value.leader_commit,
             lease_epoch: value.lease_epoch,
         }
@@ -482,10 +491,16 @@ impl From<VoteResponseProto> for VoteResponse {
 
 impl From<&SnapshotChunk> for SnapshotChunkProto {
     fn from(value: &SnapshotChunk) -> Self {
+        Self::with_data(value, value.data.clone())
+    }
+}
+
+impl SnapshotChunkProto {
+    fn with_data(value: &SnapshotChunk, data: Vec<u8>) -> Self {
         Self {
             meta: Some(SnapshotMetadataProto::from(&value.meta)),
             offset: value.offset,
-            data: value.data.clone(),
+            data,
             done: value.done,
         }
     }
@@ -508,11 +523,17 @@ impl TryFrom<SnapshotChunkProto> for SnapshotChunk {
 
 impl From<&InstallSnapshotRequest> for InstallSnapshotRequestProto {
     fn from(value: &InstallSnapshotRequest) -> Self {
+        Self::with_chunk(value, SnapshotChunkProto::from(&value.chunk))
+    }
+}
+
+impl InstallSnapshotRequestProto {
+    fn with_chunk(value: &InstallSnapshotRequest, chunk: SnapshotChunkProto) -> Self {
         Self {
             group_id: value.group_id,
             term: value.term,
             leader_id: value.leader_id,
-            chunk: Some(SnapshotChunkProto::from(&value.chunk)),
+            chunk: Some(chunk),
         }
     }
 }
@@ -634,6 +655,46 @@ impl From<&TcpRaftTransportRequest> for RpcRequestProto {
             TcpRaftTransportRequest::Batch { requests } => RequestKind::Batch(RequestBatchProto {
                 requests: requests.iter().map(RpcRequestProto::from).collect(),
             }),
+        };
+        Self { kind: Some(kind) }
+    }
+}
+
+impl From<TcpRaftTransportRequest> for RpcRequestProto {
+    fn from(value: TcpRaftTransportRequest) -> Self {
+        let kind = match value {
+            TcpRaftTransportRequest::AppendEntries {
+                target,
+                mut request,
+            } => {
+                let entries = std::mem::take(&mut request.entries)
+                    .into_iter()
+                    .map(|entry| LogEntryProto {
+                        log_id: Some(LogIdProto::from(&entry.log_id)),
+                        payload: entry.payload,
+                        is_command: entry.is_command,
+                    })
+                    .collect();
+                RequestKind::AppendEntries(TargetedAppendProto {
+                    target,
+                    request: Some(AppendEntriesRequestProto::with_entries(&request, entries)),
+                })
+            }
+            TcpRaftTransportRequest::Batch { requests } => RequestKind::Batch(RequestBatchProto {
+                requests: requests.into_iter().map(RpcRequestProto::from).collect(),
+            }),
+            TcpRaftTransportRequest::InstallSnapshot {
+                target,
+                mut request,
+            } => {
+                let data = std::mem::take(&mut request.chunk.data);
+                let chunk = SnapshotChunkProto::with_data(&request.chunk, data);
+                RequestKind::InstallSnapshot(TargetedInstallProto {
+                    target,
+                    request: Some(InstallSnapshotRequestProto::with_chunk(&request, chunk)),
+                })
+            }
+            other => return Self::from(&other),
         };
         Self { kind: Some(kind) }
     }
@@ -773,14 +834,20 @@ impl TryFrom<EnvelopeProto> for TcpRaftTransportEnvelope {
 // ---------------------------------------------------------------------------
 // Framing.
 
-fn frame(body: Vec<u8>) -> Result<Vec<u8>, RaftError> {
-    let length = u32::try_from(body.len())
+fn frame(body: &impl prost::Message) -> Result<Vec<u8>, RaftError> {
+    let body_len = body.encoded_len();
+    let length = u32::try_from(body_len)
         .map_err(|_| RaftError::Transport("a framed RPC exceeds a frame length".to_string()))?;
-    let mut out = Vec::with_capacity(RPC_MAGIC.len() + RPC_FRAME_BYTES + body.len());
+    let capacity = RPC_HEAD_BYTES
+        .checked_add(body_len)
+        .ok_or_else(|| RaftError::Transport("a framed RPC exceeds a frame length".to_string()))?;
+    let mut out = Vec::with_capacity(capacity);
     out.extend_from_slice(RPC_MAGIC);
     out.extend_from_slice(&length.to_le_bytes());
-    out.extend_from_slice(&FrameDigest::Crc32c.of(&body).to_le_bytes());
-    out.extend_from_slice(&body);
+    out.extend_from_slice(&[0; 4]);
+    body.encode_raw(&mut out);
+    let digest = FrameDigest::Crc32c.of(&out[RPC_HEAD_BYTES..]);
+    out[RPC_HEAD_BYTES - 4..RPC_HEAD_BYTES].copy_from_slice(&digest.to_le_bytes());
     Ok(out)
 }
 
@@ -840,9 +907,18 @@ pub(crate) fn framed_rpc_len(bytes: &[u8]) -> Option<usize> {
 pub fn matrixraft_encode_rpc_envelope(
     envelope: &TcpRaftTransportEnvelope,
 ) -> Result<Vec<u8>, RaftError> {
-    frame(prost::Message::encode_to_vec(&EnvelopeProto::from(
-        envelope,
-    )))
+    frame(&EnvelopeProto::from(envelope))
+}
+
+pub(crate) fn encode_owned_rpc_envelope(
+    envelope: TcpRaftTransportEnvelope,
+) -> Result<Vec<u8>, RaftError> {
+    frame(&EnvelopeProto {
+        cluster_id: envelope.cluster_id,
+        network_epoch: envelope.network_epoch,
+        user_payload: envelope.user_payload,
+        request: Some(RpcRequestProto::from(envelope.request)),
+    })
 }
 
 /// The envelope a framed request carries.
@@ -857,9 +933,7 @@ pub fn matrixraft_decode_rpc_envelope(bytes: &[u8]) -> Result<TcpRaftTransportEn
 pub fn matrixraft_encode_rpc_response(
     response: &TcpRaftTransportResponse,
 ) -> Result<Vec<u8>, RaftError> {
-    frame(prost::Message::encode_to_vec(&RpcResponseProto::from(
-        response,
-    )))
+    frame(&RpcResponseProto::from(response))
 }
 
 /// The response a framed reply carries.

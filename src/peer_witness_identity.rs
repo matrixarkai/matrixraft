@@ -450,8 +450,9 @@ mod tests {
                     .unwrap();
             } else {
                 peer.journal
-                    .append_decoded_ready(&mut record, &entries, &HardState::default())
+                    .stage_decoded_ready(&mut record, &entries, &HardState::default())
                     .unwrap();
+                peer.journal.sync_append().unwrap();
             }
             let saved = records(&path);
             assert!(

@@ -3,41 +3,143 @@
 #![cfg(feature = "peer-runtime")]
 
 use matrixraft::peer_runtime::{
-    DurablePeer, MembershipChange, PeerOptions, PeerProposalOptions, PeerRole, PeerRoles,
-    PeerTuning,
+    DurablePeer, MembershipChange, PeerOptions, PeerPacket, PeerProposalOptions, PeerRole,
+    PeerRoles, PeerTuning,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
     collections::{BTreeMap, VecDeque},
-    io::{Read, Write},
+    io::{ErrorKind, IoSlice, Read, Seek, Write},
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct PeerAllocations {
+    calls: usize,
+    requested_bytes: usize,
+}
+
+thread_local! {
+    static ALLOCATIONS: Cell<PeerAllocations> = const {
+        Cell::new(PeerAllocations { calls: 0, requested_bytes: 0 })
+    };
+}
+
+fn count_allocation(bytes: usize) {
+    let _ = ALLOCATIONS.try_with(|counter| {
+        let mut total = counter.get();
+        total.calls += 1;
+        total.requested_bytes += bytes;
+        counter.set(total);
+    });
+}
+
+struct CountingAllocator;
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count_allocation(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count_allocation(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count_allocation(size);
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
     Campaign,
     Propose(Vec<u8>),
+    DirectPropose(Vec<u8>),
+    CloseDirectPeers,
+    StartProcessAllocations,
+    StopProcessAllocations,
     ProposeBatch(Vec<Vec<u8>>),
     ProposeGroup(Vec<Vec<u8>>),
+    DirectProposeGroup(Vec<Vec<u8>>),
+    DirectProposeBatch(Vec<Vec<u8>>),
     Step(Vec<u8>),
     StepBatch(Vec<Vec<u8>>),
     Inspect,
+    AppliedCount,
+    CreateCheckpoint { compress: bool, file_backed: bool },
+    SuppressDirectVoter(Option<u64>),
     Tick,
+    DirectTick,
     AddWitness(u64),
     ProposeCommand(Vec<u8>),
     WitnessCampaignForbidden,
     WitnessVoting(bool),
     ForceCampaign,
 }
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct SnapshotRestoreSample {
+    restores: usize,
+    writes: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Reply {
     packets: Vec<(u64, Vec<u8>)>,
     applied: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     membership: Option<ProcessMembership>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allocations: Option<PeerAllocations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logical_wal_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot_restores: Option<SnapshotRestoreSample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_bytes: Option<usize>,
+}
+
+fn set_process_allocation_window(active: bool) -> PeerAllocations {
+    let path = std::env::var_os("MATRIXRAFT_ALLOC_FILE").expect("allocation probe is required");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&u64::from(active).to_le_bytes())
+        .unwrap();
+    if active {
+        return PeerAllocations::default();
+    }
+    let record = std::fs::read(path).unwrap();
+    assert_eq!(record.len(), 24);
+    PeerAllocations {
+        calls: u64::from_le_bytes(record[8..16].try_into().unwrap())
+            .try_into()
+            .unwrap(),
+        requested_bytes: u64::from_le_bytes(record[16..24].try_into().unwrap())
+            .try_into()
+            .unwrap(),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,30 +152,255 @@ struct ProcessMembership {
     leader: bool,
 }
 
+const BINARY_PROPOSE: u8 = 0x80;
+const BINARY_STEP: u8 = 0x81;
+const BINARY_DIRECT_PROPOSE: u8 = 0x82;
+const BINARY_DIRECT_GROUP: u8 = 0x83;
+const BINARY_DIRECT_BATCH: u8 = 0x84;
+const BINARY_DIRECT_TICK: u8 = 0x85;
+
+#[derive(prost::Message)]
+struct DirectGroup {
+    #[prost(bytes = "vec", repeated, tag = "1")]
+    entries: Vec<Vec<u8>>,
+}
+const COMMITTED_WRITE: u8 = 0x83;
+const WRITE_NOT_LEADER: u8 = 0x84;
+
+#[derive(prost::Message)]
+struct PacketReply {
+    #[prost(message, repeated, tag = "1")]
+    packets: Vec<TransportPacket>,
+    #[prost(uint64, tag = "2")]
+    direct_packets: u64,
+    #[prost(uint64, tag = "3")]
+    direct_bytes: u64,
+    #[prost(uint64, tag = "4")]
+    initial_ready_us: u64,
+    #[prost(uint64, tag = "5")]
+    post_ready_us: u64,
+    #[prost(uint64, tag = "6")]
+    ready_started_unix_us: u64,
+}
+
+#[derive(prost::Message)]
+struct TransportPacket {
+    #[prost(uint64, tag = "1")]
+    destination: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    bytes: Vec<u8>,
+}
+
 fn send<T: Serialize>(stream: &mut TcpStream, value: &T) {
     let bytes = serde_json::to_vec(value).unwrap();
-    assert!(bytes.len() <= 8 * 1024 * 1024);
-    stream
-        .write_all(&(bytes.len() as u32).to_be_bytes())
-        .unwrap();
-    stream.write_all(&bytes).unwrap();
+    send_frame(stream, None, &bytes);
+}
+fn send_frame(stream: &mut TcpStream, tag: Option<u8>, payload: &[u8]) {
+    let length = usize::from(tag.is_some()) + payload.len();
+    assert!(length <= 8 * 1024 * 1024);
+    let mut header = [0; 5];
+    header[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    header[4] = tag.unwrap_or_default();
+    let mut slices = [
+        IoSlice::new(&header[..4 + usize::from(tag.is_some())]),
+        IoSlice::new(payload),
+    ];
+    let mut remaining = &mut slices[..if payload.is_empty() { 1 } else { 2 }];
+    while !remaining.is_empty() {
+        match stream.write_vectored(remaining) {
+            Ok(0) => panic!("TCP write stopped inside a frame"),
+            Ok(bytes) => IoSlice::advance_slices(&mut remaining, bytes),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => panic!("TCP frame write failed: {error}"),
+        }
+    }
 }
 fn receive<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> T {
+    receive_next(stream).expect("voter closed its connection before replying")
+}
+fn receive_next<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> Option<T> {
+    receive_frame(stream).map(|bytes| serde_json::from_slice(&bytes).unwrap())
+}
+fn receive_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     let mut size = [0; 4];
-    stream.read_exact(&mut size).unwrap();
+    match stream.read_exact(&mut size[..1]) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+        Err(error) => panic!("read voter frame: {error}"),
+    }
+    stream.read_exact(&mut size[1..]).unwrap();
     let size = u32::from_be_bytes(size) as usize;
     assert!(size <= 8 * 1024 * 1024);
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    Some(bytes)
 }
-fn timeouts(stream: &TcpStream) {
+fn configure_stream(stream: &TcpStream) {
+    stream.set_nodelay(true).unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+}
+
+fn configured_voter_address(id: u64) -> Option<String> {
+    std::env::var(format!("MATRIXRAFT_BENCH_VOTER_{id}_ADDR")).ok()
+}
+
+fn voter_address(root: &Path, id: u64) -> String {
+    configured_voter_address(id)
+        .unwrap_or_else(|| std::fs::read_to_string(root.join(format!("{id}.addr"))).unwrap())
+}
+
+fn connect(address: &str) -> TcpStream {
+    let stream =
+        TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_secs(5)).unwrap();
+    configure_stream(&stream);
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     stream
-        .set_write_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+}
+
+fn exchange_binary(stream: &mut TcpStream, tag: u8, bytes: &[u8]) -> PacketReply {
+    send_frame(stream, Some(tag), bytes);
+    let frame = receive_frame(stream).expect("voter closed before binary reply");
+    prost::Message::decode(frame.as_slice()).unwrap()
+}
+
+fn gzip_checkpoint(bytes: &[u8], args: &[&str]) -> Vec<u8> {
+    let mut input = tempfile::tempfile().unwrap();
+    input.write_all(bytes).unwrap();
+    input.rewind().unwrap();
+    let output = Command::new("gzip")
+        .args(args)
+        .stdin(Stdio::from(input))
+        .output()
+        .expect("gzip is required for the compressed checkpoint benchmark");
+    assert!(output.status.success(), "gzip failed: {:?}", output.stderr);
+    output.stdout
+}
+
+fn collect_ready(
+    peer: &mut DurablePeer,
+    applied: &mut Vec<Vec<u8>>,
+    snapshot_restores: &mut SnapshotRestoreSample,
+) -> Vec<(u64, Vec<u8>)> {
+    let applied = std::cell::RefCell::new(applied);
+    peer.process_ready_with_snapshot_reader(
+        |_, bytes| {
+            if !bytes.is_empty() {
+                applied.borrow_mut().push(bytes.to_vec());
+            }
+            Ok(())
+        },
+        |_, reader, length| {
+            let mut bytes = Vec::with_capacity(length as usize);
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes.len() as u64, length);
+            let snapshot = if bytes.starts_with(&[0x1f, 0x8b]) {
+                std::borrow::Cow::Owned(gzip_checkpoint(&bytes, &["-d", "-c"]))
+            } else {
+                std::borrow::Cow::Borrowed(bytes.as_slice())
+            };
+            **applied.borrow_mut() = <DirectGroup as prost::Message>::decode(snapshot.as_ref())
+                .unwrap()
+                .entries;
+            snapshot_restores.restores += 1;
+            snapshot_restores.writes = applied.borrow().len();
+            Ok(())
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|packet| (packet.to, packet.bytes))
+    .collect()
+}
+
+struct EarlyReplication {
+    send: BTreeMap<u64, mpsc::Sender<PeerPacket>>,
+    receive: mpsc::Receiver<(usize, PacketReply)>,
+    pending: Arc<AtomicUsize>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl EarlyReplication {
+    fn start(
+        root: &Path,
+        local: u64,
+        count: u64,
+        peer: &mut DurablePeer,
+        early: bool,
+        unavailable: Option<u64>,
+    ) -> Self {
+        let (complete, receive) = mpsc::channel();
+        let mut send = BTreeMap::new();
+        let mut workers = Vec::new();
+        for to in (1..=count).filter(|&id| id != local && Some(id) != unavailable) {
+            let (dispatch, work) = mpsc::channel::<PeerPacket>();
+            let complete = complete.clone();
+            let root = root.to_owned();
+            workers.push(std::thread::spawn(move || {
+                let mut connection = None;
+                for packet in work {
+                    let stream =
+                        connection.get_or_insert_with(|| connect(&voter_address(&root, to)));
+                    let reply = exchange_binary(stream, BINARY_STEP, &packet.bytes);
+                    complete.send((packet.bytes.len(), reply)).unwrap();
+                }
+            }));
+            send.insert(to, dispatch);
+        }
+        let pending = Arc::new(AtomicUsize::new(0));
+        let sink_pending = Arc::clone(&pending);
+        let sink_send = send.clone();
+        if early {
+            let sink: matrixraft::peer_runtime::EarlyPacketSink = Box::new(move |packets| {
+                for packet in packets {
+                    if Some(packet.to) == unavailable {
+                        continue;
+                    }
+                    sink_send[&packet.to]
+                        .send(packet)
+                        .map_err(|error| matrixraft::RaftError::Transport(error.to_string()))?;
+                    sink_pending.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            });
+            if std::env::var_os("MATRIXRAFT_BENCH_EARLY_QUORUM_ONLY").is_some() {
+                peer.set_early_packet_sink_for_voters(
+                    sink,
+                    send.keys().copied().take(count as usize / 2),
+                );
+            } else {
+                peer.set_early_packet_sink(Some(sink));
+            }
+        }
+        Self {
+            send,
+            receive,
+            pending,
+            workers,
+        }
+    }
+
+    fn stop(self, peer: &mut DurablePeer) {
+        assert_eq!(self.pending.load(Ordering::Relaxed), 0);
+        peer.set_early_packet_sink(None);
+        drop(self.send);
+        for worker in self.workers {
+            worker.join().unwrap();
+        }
+    }
+}
+
+fn election_tick_millis() -> u64 {
+    std::env::var("MATRIXRAFT_BENCH_ELECTION_TICK_MS").map_or(100, |value| {
+        value
+            .parse::<u64>()
+            .ok()
+            .filter(|millis| matches!(millis, 100 | 200))
+            .expect("MATRIXRAFT_BENCH_ELECTION_TICK_MS must be 100 or 200")
+    })
 }
 
 #[test]
@@ -120,107 +447,360 @@ fn peer_transport_child() {
             },
         )
     } else {
-        DurablePeer::open(options)
+        let wal_preallocate_bytes = std::env::var("MATRIXRAFT_BENCH_WAL_PREALLOCATE_BYTES")
+            .ok()
+            .map(|value| value.parse().unwrap());
+        let wal_zero_fill_bytes = std::env::var("MATRIXRAFT_BENCH_WAL_ZERO_FILL_BYTES")
+            .ok()
+            .map(|value| value.parse().unwrap());
+        let tick_ms = election_tick_millis() as usize;
+        DurablePeer::open_with_tuning(
+            options,
+            PeerTuning {
+                election_tick: 1000 / tick_ms,
+                heartbeat_tick: 200 / tick_ms,
+                wal_preallocate_bytes,
+                wal_zero_fill_bytes,
+                compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
+                    .is_some(),
+                ..Default::default()
+            },
+        )
     }
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = std::env::var("MATRIXRAFT_PROCESS_TEST_BIND")
+        .ok()
+        .or_else(|| configured_voter_address(id))
+        .unwrap_or_else(|| "127.0.0.1:0".into());
+    let listener = TcpListener::bind(bind).unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let pending = root.join(format!("{id}.pending"));
     std::fs::write(&pending, address).unwrap();
     std::fs::rename(pending, root.join(format!("{id}.addr"))).unwrap();
+    let mut snapshot_restores = SnapshotRestoreSample::default();
     let mut applied = Vec::new();
+    let mut peer_allocations = PeerAllocations::default();
+    let mut outbound = BTreeMap::new();
+    let mut early: Option<EarlyReplication> = None;
+    let mut unavailable = None;
     for connection in listener.incoming() {
         let mut stream = connection.unwrap();
-        timeouts(&stream);
-        let request: Request = receive(&mut stream);
-        let inspect = matches!(&request, Request::Inspect);
-        match request {
-            Request::Campaign => peer.campaign().unwrap(),
-            Request::Propose(bytes) => {
-                peer.propose(bytes).unwrap();
+        configure_stream(&stream);
+        while let Some(mut frame) = receive_frame(&mut stream) {
+            let binary = matches!(
+                frame.first(),
+                Some(
+                    &BINARY_PROPOSE
+                        | &BINARY_STEP
+                        | &BINARY_DIRECT_PROPOSE
+                        | &BINARY_DIRECT_GROUP
+                        | &BINARY_DIRECT_BATCH
+                        | &BINARY_DIRECT_TICK
+                )
+            );
+            let request = if binary {
+                match frame.remove(0) {
+                    BINARY_PROPOSE => Request::Propose(frame),
+                    BINARY_STEP => Request::Step(frame),
+                    BINARY_DIRECT_TICK => Request::DirectTick,
+                    BINARY_DIRECT_PROPOSE => Request::DirectPropose(frame),
+                    BINARY_DIRECT_GROUP => Request::DirectProposeGroup(
+                        <DirectGroup as prost::Message>::decode(frame.as_slice())
+                            .unwrap()
+                            .entries,
+                    ),
+                    BINARY_DIRECT_BATCH => Request::DirectProposeBatch(
+                        <DirectGroup as prost::Message>::decode(frame.as_slice())
+                            .unwrap()
+                            .entries,
+                    ),
+                    _ => unreachable!(),
+                }
+            } else {
+                serde_json::from_slice(&frame).unwrap()
+            };
+            let inspect = matches!(&request, Request::Inspect);
+            let inspect_count = matches!(&request, Request::AppliedCount);
+            let direct_count = match &request {
+                Request::DirectPropose(_) => 1,
+                Request::DirectProposeGroup(entries) | Request::DirectProposeBatch(entries) => {
+                    assert!(!entries.is_empty());
+                    entries.len()
+                }
+                _ => 0,
+            };
+            let write = direct_count != 0;
+            let direct = write || matches!(&request, Request::DirectTick);
+            if write && !peer.is_leader() {
+                send_frame(&mut stream, Some(WRITE_NOT_LEADER), &[]);
+                continue;
             }
-            Request::ProposeBatch(entries) => {
-                for bytes in entries {
+            if direct && early.is_none() {
+                let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
+                let deferred_parallel =
+                    std::env::var_os("MATRIXRAFT_BENCH_DEFERRED_PARALLEL").is_some();
+                if early_send || deferred_parallel {
+                    early = Some(EarlyReplication::start(
+                        root,
+                        id,
+                        count,
+                        &mut peer,
+                        early_send,
+                        unavailable,
+                    ));
+                }
+            }
+            let applied_before = applied.len();
+            // Count request handling, Ready processing and packet collection on
+            // this peer thread. The test transport decodes and encodes outside it.
+            let before = ALLOCATIONS.get();
+            let mut measured_allocations = None;
+            let mut checkpoint_bytes = None;
+            match request {
+                Request::Campaign => peer.campaign().unwrap(),
+                Request::StartProcessAllocations | Request::StopProcessAllocations => {
+                    measured_allocations = Some(set_process_allocation_window(matches!(
+                        request,
+                        Request::StartProcessAllocations
+                    )));
+                }
+                Request::CloseDirectPeers => {
+                    outbound.clear();
+                    if let Some(worker) = early.take() {
+                        worker.stop(&mut peer);
+                    }
+                }
+                Request::Propose(bytes) | Request::DirectPropose(bytes) => {
                     peer.propose(bytes).unwrap();
                 }
-            }
-            Request::Step(bytes) => peer.step(&bytes).unwrap(),
-            Request::ProposeGroup(entries) => {
-                peer.propose_batch(entries).unwrap();
-            }
-            Request::StepBatch(packets) => {
-                for bytes in packets {
-                    peer.step(&bytes).unwrap();
-                }
-            }
-            Request::Inspect => {}
-            Request::Tick => peer.tick().unwrap(),
-            Request::AddWitness(id) => {
-                peer.propose_membership_auto(MembershipChange::AddWitness(id))
-                    .unwrap();
-            }
-            Request::ProposeCommand(bytes) => {
-                peer.propose_with_options(
-                    PeerProposalOptions {
-                        durable_command: true,
-                        ..Default::default()
-                    },
-                    bytes,
-                )
-                .unwrap();
-            }
-            Request::WitnessCampaignForbidden => {
-                assert!(peer.campaign().is_err());
-            }
-            Request::WitnessVoting(enabled) => {
-                peer.propose_membership_auto(MembershipChange::SetWitnessVoting(enabled))
-                    .unwrap();
-            }
-            Request::ForceCampaign => peer.force_campaign().unwrap(),
-        }
-        let packets = peer
-            .process_ready(|_, bytes| {
-                if !bytes.is_empty() {
-                    applied.push(bytes.to_vec());
-                }
-                Ok(())
-            })
-            .unwrap()
-            .into_iter()
-            .map(|packet| (packet.to, packet.bytes))
-            .collect();
-        send(
-            &mut stream,
-            &Reply {
-                packets,
-                applied: if inspect { applied.clone() } else { Vec::new() },
-                membership: (inspect && roles).then(|| {
-                    let membership = peer.membership();
-                    ProcessMembership {
-                        voters: membership.voters,
-                        outgoing: membership.outgoing_voters,
-                        witnesses: membership.witnesses,
-                        witness_voting: membership.witness_voting,
-                        nonvoting_witnesses: membership.nonvoting_witnesses,
-                        leader: peer.is_leader(),
+                Request::ProposeBatch(entries) | Request::DirectProposeBatch(entries) => {
+                    for bytes in entries {
+                        peer.propose(bytes).unwrap();
                     }
-                }),
-            },
-        );
+                }
+                Request::Step(bytes) => peer.step(&bytes).unwrap(),
+                Request::ProposeGroup(entries) | Request::DirectProposeGroup(entries) => {
+                    let count = entries.len();
+                    let positions = peer.propose_batch(entries).unwrap();
+                    assert_eq!(positions.len(), count);
+                    assert!(positions.windows(2).all(|pair| {
+                        pair[0].term == pair[1].term && pair[0].index + 1 == pair[1].index
+                    }));
+                }
+                Request::StepBatch(packets) => {
+                    for bytes in packets {
+                        peer.step(&bytes).unwrap();
+                    }
+                }
+                Request::SuppressDirectVoter(voter) => {
+                    assert_ne!(voter, Some(id));
+                    assert!(
+                        early.is_none(),
+                        "set failed voter before starting direct writes"
+                    );
+                    unavailable = voter;
+                }
+                Request::CreateCheckpoint {
+                    compress,
+                    file_backed,
+                } => {
+                    let snapshot = DirectGroup {
+                        entries: applied.clone(),
+                    };
+                    let mut payload = prost::Message::encode_to_vec(&snapshot);
+                    if compress {
+                        let candidate = gzip_checkpoint(&payload, &["-1", "-n", "-c"]);
+                        if candidate.len() < payload.len() {
+                            payload = candidate;
+                        }
+                    }
+                    checkpoint_bytes = Some(payload.len());
+                    if file_backed {
+                        let mut reader = payload.as_slice();
+                        peer.checkpoint_from_reader(&mut reader, payload.len() as u64)
+                            .unwrap();
+                    } else {
+                        peer.checkpoint(payload).unwrap();
+                    }
+                }
+                Request::Inspect | Request::AppliedCount => {}
+                Request::Tick | Request::DirectTick => peer.tick().unwrap(),
+                Request::AddWitness(id) => {
+                    peer.propose_membership_auto(MembershipChange::AddWitness(id))
+                        .unwrap();
+                }
+                Request::ProposeCommand(bytes) => {
+                    peer.propose_with_options(
+                        PeerProposalOptions {
+                            durable_command: true,
+                            ..Default::default()
+                        },
+                        bytes,
+                    )
+                    .unwrap();
+                }
+                Request::WitnessCampaignForbidden => {
+                    assert!(peer.campaign().is_err());
+                }
+                Request::WitnessVoting(enabled) => {
+                    peer.propose_membership_auto(MembershipChange::SetWitnessVoting(enabled))
+                        .unwrap();
+                }
+                Request::ForceCampaign => peer.force_campaign().unwrap(),
+            }
+            let ready_started_unix_us = if direct {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros() as u64
+            } else {
+                0
+            };
+            let ready_started = direct.then(Instant::now);
+            let mut packets = collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+            let ready_finished = direct.then(Instant::now);
+            let mut post_ready_us = 0;
+            let direct_traffic = direct.then(|| {
+                assert!(binary, "direct writes require two binary replies");
+                let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
+                let mut traffic = ReplicationTraffic::default();
+                let mut acknowledged = !write;
+                loop {
+                    if !acknowledged && applied.len() == applied_before + direct_count {
+                        post_ready_us = ready_finished.unwrap().elapsed().as_micros() as u64;
+                        send_frame(&mut stream, Some(COMMITTED_WRITE), &[]);
+                        acknowledged = true;
+                    }
+                    if let Some(worker) = &early {
+                        while queue.front().is_some_and(|(to, _)| *to != id) {
+                            let (to, bytes) = queue.pop_front().unwrap();
+                            if Some(to) == unavailable {
+                                continue;
+                            }
+                            worker.send[&to].send(PeerPacket { to, bytes }).unwrap();
+                            worker.pending.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some(worker) = early.as_ref().filter(|worker| {
+                        worker.pending.load(Ordering::Relaxed) > 0
+                            && queue.front().is_none_or(|(to, _)| *to != id)
+                    }) {
+                        let (bytes, reply) = worker.receive.recv().unwrap();
+                        worker.pending.fetch_sub(1, Ordering::Relaxed);
+                        traffic.packets += 1;
+                        assert!(traffic.packets <= 10_000, "direct exchange did not settle");
+                        traffic.encoded_bytes += bytes;
+                        for packet in reply.packets.into_iter().rev() {
+                            queue.push_front((packet.destination, packet.bytes));
+                        }
+                        continue;
+                    }
+                    let Some((to, bytes)) = queue.pop_front() else {
+                        break;
+                    };
+                    if Some(to) == unavailable {
+                        continue;
+                    }
+                    assert!((1..=count).contains(&to));
+                    traffic.packets += 1;
+                    assert!(traffic.packets <= 10_000, "direct exchange did not settle");
+                    traffic.encoded_bytes += bytes.len();
+                    if to == id {
+                        peer.step(&bytes).unwrap();
+                        queue.extend(collect_ready(
+                            &mut peer,
+                            &mut applied,
+                            &mut snapshot_restores,
+                        ));
+                    } else {
+                        let stream = outbound
+                            .entry(to)
+                            .or_insert_with(|| connect(&voter_address(root, to)));
+                        let reply = exchange_binary(stream, BINARY_STEP, &bytes);
+                        // Consume this follower's response before waiting for
+                        // another follower so a quorum can acknowledge early.
+                        for packet in reply.packets.into_iter().rev() {
+                            queue.push_front((packet.destination, packet.bytes));
+                        }
+                    }
+                }
+                assert!(acknowledged && (!write || applied.len() == applied_before + direct_count));
+                (traffic.packets, traffic.encoded_bytes)
+            });
+            if !inspect {
+                let after = ALLOCATIONS.get();
+                peer_allocations.calls += after.calls - before.calls;
+                peer_allocations.requested_bytes += after.requested_bytes - before.requested_bytes;
+            }
+            if binary {
+                let reply = PacketReply {
+                    packets: packets
+                        .into_iter()
+                        .map(|(destination, bytes)| TransportPacket { destination, bytes })
+                        .collect(),
+                    direct_packets: direct_traffic.map_or(0, |traffic| traffic.0 as u64),
+                    direct_bytes: direct_traffic.map_or(0, |traffic| traffic.1 as u64),
+                    initial_ready_us: ready_started
+                        .zip(ready_finished)
+                        .map_or(0, |(start, end)| (end - start).as_micros() as u64),
+                    post_ready_us,
+                    ready_started_unix_us,
+                };
+                send_frame(&mut stream, None, &prost::Message::encode_to_vec(&reply));
+                continue;
+            }
+            send(
+                &mut stream,
+                &Reply {
+                    packets,
+                    applied: if inspect { applied.clone() } else { Vec::new() },
+                    allocations: measured_allocations.or(inspect.then_some(peer_allocations)),
+                    logical_wal_bytes: inspect.then(|| peer.persisted_wal_bytes().unwrap()),
+                    applied_count: inspect_count.then_some(applied.len()),
+                    snapshot_restores: inspect.then_some(snapshot_restores),
+                    checkpoint_bytes,
+                    membership: (inspect && roles).then(|| {
+                        let membership = peer.membership();
+                        ProcessMembership {
+                            voters: membership.voters,
+                            outgoing: membership.outgoing_voters,
+                            witnesses: membership.witnesses,
+                            witness_voting: membership.witness_voting,
+                            nonvoting_witnesses: membership.nonvoting_witnesses,
+                            leader: peer.is_leader(),
+                        }
+                    }),
+                },
+            );
+        }
     }
 }
 
 struct Voter {
     child: Child,
     address: String,
+    connection: std::cell::RefCell<Option<TcpStream>>,
 }
 impl Drop for Voter {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
     }
 }
 impl Voter {
+    fn stop(&mut self) {
+        if let Some(control) = self.child.stdin.take() {
+            drop(control);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
     fn start(root: &Path, id: u64, count: u64) -> Self {
         Self::start_inner(root, id, count, false)
     }
@@ -234,17 +814,42 @@ impl Voter {
         roles: bool,
         bootstrap_disabled: bool,
     ) -> Self {
+        Self::start_child(
+            root,
+            id,
+            count,
+            roles,
+            bootstrap_disabled,
+            "peer_transport_child",
+        )
+    }
+
+    fn start_child(
+        root: &Path,
+        id: u64,
+        count: u64,
+        roles: bool,
+        bootstrap_disabled: bool,
+        entry: &str,
+    ) -> Self {
         let address_file = root.join(format!("{id}.addr"));
         if address_file.exists() {
             std::fs::remove_file(&address_file).unwrap();
         }
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "peer_transport_child",
-                "--ignored",
-                "--nocapture",
-            ])
+        let executable = std::env::current_exe().unwrap();
+        let mut command = if let Some(launcher) = std::env::var_os("MATRIXRAFT_BENCH_PEER_LAUNCHER")
+        {
+            let mut command = Command::new(launcher);
+            command.arg(id.to_string()).arg(executable);
+            if std::env::var_os("MATRIXRAFT_BENCH_SUPERVISE_PEERS").is_some() {
+                command.stdin(Stdio::piped());
+            }
+            command
+        } else {
+            Command::new(executable)
+        };
+        command
+            .args(["--exact", entry, "--ignored", "--nocapture"])
             .env("MATRIXRAFT_PROCESS_TEST_DIR", root)
             .env("MATRIXRAFT_PROCESS_TEST_ID", id.to_string())
             .env("MATRIXRAFT_PROCESS_TEST_COUNT", count.to_string())
@@ -257,20 +862,32 @@ impl Voter {
                 if bootstrap_disabled { "1" } else { "0" },
             )
             .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::inherit());
+        if let Some(preload) = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD") {
+            command
+                .env("LD_PRELOAD", preload)
+                .env("MATRIXRAFT_ALLOC_FILE", root.join(format!("{id}.alloc")));
+        }
+        let child = command.spawn().unwrap();
         let mut voter = Self {
             child,
             address: String::new(),
+            connection: std::cell::RefCell::new(None),
         };
         let deadline = Instant::now() + Duration::from_secs(15);
+        let configured = configured_voter_address(id)
+            .map(|address| address.parse::<std::net::SocketAddr>().unwrap());
         loop {
             assert!(
                 voter.child.try_wait().unwrap().is_none(),
                 "child exited during startup"
             );
-            if let Ok(address) = std::fs::read_to_string(&address_file) {
+            if let Some(address) = configured {
+                if TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok() {
+                    voter.address = address.to_string();
+                    return voter;
+                }
+            } else if let Ok(address) = std::fs::read_to_string(&address_file) {
                 voter.address = address;
                 return voter;
             }
@@ -279,20 +896,572 @@ impl Voter {
         }
     }
     fn request(&self, request: Request) -> Reply {
-        let mut stream =
-            TcpStream::connect_timeout(&self.address.parse().unwrap(), Duration::from_secs(5))
-                .unwrap();
-        timeouts(&stream);
-        send(&mut stream, &request);
-        receive(&mut stream)
+        if std::env::var_os("MATRIXRAFT_BENCH_BINARY_FRAMES").is_some() {
+            let binary = match &request {
+                Request::Propose(bytes) => Some((BINARY_PROPOSE, bytes)),
+                Request::Step(bytes) => Some((BINARY_STEP, bytes)),
+                _ => None,
+            };
+            if let Some((tag, bytes)) = binary {
+                return self.with_connection(|stream| {
+                    let reply = exchange_binary(stream, tag, bytes);
+                    Reply {
+                        packets: reply
+                            .packets
+                            .into_iter()
+                            .map(|packet| (packet.destination, packet.bytes))
+                            .collect(),
+                        applied: Vec::new(),
+                        membership: None,
+                        allocations: None,
+                        logical_wal_bytes: None,
+                        applied_count: None,
+                        snapshot_restores: None,
+                        checkpoint_bytes: None,
+                    }
+                });
+            }
+        }
+        self.exchange(request)
+    }
+
+    fn direct_tick(&self) -> ReplicationTraffic {
+        let reply = self.with_connection(|stream| exchange_binary(stream, BINARY_DIRECT_TICK, &[]));
+        assert!(reply.packets.is_empty());
+        ReplicationTraffic {
+            packets: reply.direct_packets as usize,
+            encoded_bytes: reply.direct_bytes as usize,
+        }
+    }
+
+    fn direct_write(
+        &self,
+        entries: &[Vec<u8>],
+        grouped: bool,
+    ) -> (QuorumMeasurement, ReplicationTraffic) {
+        self.try_direct_write(entries, grouped)
+            .expect("direct write was sent to a non-leader")
+    }
+
+    fn try_direct_write(
+        &self,
+        entries: &[Vec<u8>],
+        grouped: bool,
+    ) -> Option<(QuorumMeasurement, ReplicationTraffic)> {
+        self.with_connection(|stream| {
+            let started = Instant::now();
+            if let [bytes] = entries {
+                send_frame(stream, Some(BINARY_DIRECT_PROPOSE), bytes);
+            } else {
+                let group = DirectGroup {
+                    entries: entries.to_vec(),
+                };
+                let encoded = prost::Message::encode_to_vec(&group);
+                let tag = if grouped {
+                    BINARY_DIRECT_GROUP
+                } else {
+                    BINARY_DIRECT_BATCH
+                };
+                send_frame(stream, Some(tag), &encoded);
+            }
+            let ack = receive_frame(stream).expect("leader closed before committing the write");
+            let committed = started.elapsed();
+            if ack == [WRITE_NOT_LEADER] {
+                return None;
+            }
+            assert_eq!(ack, [COMMITTED_WRITE]);
+            let metrics = receive_frame(stream).expect("leader closed before reporting traffic");
+            let reply: PacketReply = prost::Message::decode(metrics.as_slice()).unwrap();
+            assert!(reply.packets.is_empty());
+            Some((
+                QuorumMeasurement {
+                    client_time: committed,
+                    initial_ready_us: reply.initial_ready_us,
+                    post_ready_us: reply.post_ready_us,
+                    ready_started_unix_us: reply.ready_started_unix_us,
+                },
+                ReplicationTraffic {
+                    packets: reply.direct_packets as usize,
+                    encoded_bytes: reply.direct_bytes as usize,
+                },
+            ))
+        })
+    }
+
+    fn exchange<Response: serde::de::DeserializeOwned>(&self, request: impl Serialize) -> Response {
+        self.with_connection(|stream| {
+            send(stream, &request);
+            receive(stream)
+        })
+    }
+
+    fn with_connection<Response>(
+        &self,
+        action: impl FnOnce(&mut TcpStream) -> Response,
+    ) -> Response {
+        let mut connection = self.connection.borrow_mut();
+        let stream = connection.get_or_insert_with(|| connect(&self.address));
+        action(stream)
     }
 }
-fn deliver(voters: &[Voter], packets: Vec<(u64, Vec<u8>)>) {
-    let mut queue: VecDeque<_> = packets.into();
-    for _ in 0..10_000 {
-        let Some((to, bytes)) = queue.pop_front() else {
+
+struct QuorumMeasurement {
+    client_time: Duration,
+    initial_ready_us: u64,
+    post_ready_us: u64,
+    ready_started_unix_us: u64,
+}
+
+#[cfg(target_os = "linux")]
+mod shared_processes {
+    use super::*;
+    use matrixraft::peer_runtime::SharedWalDurability;
+
+    #[derive(Serialize, Deserialize)]
+    enum GroupRequest {
+        UseIndependent,
+        Campaign,
+        HoldElections,
+        Tick,
+        Propose([Option<Vec<u8>>; 2]),
+        Step(Vec<(usize, Vec<u8>)>),
+        Inspect,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct GroupReply {
+        packets: Vec<(u64, usize, Vec<u8>)>,
+        applied: [Vec<Vec<u8>>; 2],
+        applied_counts: [usize; 2],
+        barriers: u64,
+        wal_bytes: u64,
+        allocations: PeerAllocations,
+        leaders: [bool; 2],
+        ready_nanos: u64,
+    }
+
+    #[test]
+    #[ignore = "subprocess entry point for shared WAL TCP test"]
+    fn child() {
+        let Some(root) = std::env::var_os("MATRIXRAFT_PROCESS_TEST_DIR") else {
             return;
         };
+        let root = Path::new(&root);
+        let node: u64 = std::env::var("MATRIXRAFT_PROCESS_TEST_ID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let count: u64 = std::env::var("MATRIXRAFT_PROCESS_TEST_COUNT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let tuning = PeerTuning {
+            compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
+                .is_some(),
+            ..Default::default()
+        };
+        let mut peers = [1, 2].map(|group| {
+            DurablePeer::open_with_tuning(
+                PeerOptions {
+                    group_id: group,
+                    node_id: node,
+                    voters: (1..=count).collect(),
+                    wal_path: root.join(format!("{node}-{group}.wal")),
+                },
+                tuning,
+            )
+            .unwrap()
+        });
+        let coordinator = SharedWalDurability::new(root, Duration::ZERO, peers.len()).unwrap();
+        let bind = configured_voter_address(node).unwrap_or_else(|| "127.0.0.1:0".into());
+        let listener = TcpListener::bind(bind).unwrap();
+        let pending = root.join(format!("{node}.pending"));
+        std::fs::write(&pending, listener.local_addr().unwrap().to_string()).unwrap();
+        std::fs::rename(pending, root.join(format!("{node}.addr"))).unwrap();
+        let mut applied: [Vec<Vec<u8>>; 2] = Default::default();
+        let mut results = Vec::with_capacity(peers.len());
+        let mut allocations = PeerAllocations::default();
+        let mut shared = true;
+        let mut ready_nanos = 0;
+        for connection in listener.incoming() {
+            let mut stream = connection.unwrap();
+            configure_stream(&stream);
+            while let Some(request) = receive_next::<GroupRequest>(&mut stream) {
+                let inspect = matches!(&request, GroupRequest::Inspect);
+                let before = ALLOCATIONS.get();
+                match request {
+                    GroupRequest::UseIndependent => shared = false,
+                    GroupRequest::Campaign => {
+                        for peer in &mut peers {
+                            peer.campaign().unwrap();
+                        }
+                    }
+                    GroupRequest::HoldElections => {
+                        for peer in &mut peers {
+                            peer.set_automatic_elections(false).unwrap();
+                        }
+                    }
+                    GroupRequest::Tick => {
+                        for peer in &mut peers {
+                            peer.tick().unwrap();
+                        }
+                    }
+                    GroupRequest::Propose(payloads) => {
+                        for (peer, payload) in peers
+                            .iter_mut()
+                            .zip(payloads)
+                            .filter_map(|(peer, payload)| payload.map(|payload| (peer, payload)))
+                        {
+                            peer.propose_with_options(
+                                PeerProposalOptions {
+                                    durable_command: true,
+                                    ..Default::default()
+                                },
+                                payload,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    GroupRequest::Step(packets) => {
+                        for (group, bytes) in packets {
+                            peers[group].step(&bytes).unwrap();
+                        }
+                    }
+                    GroupRequest::Inspect => {}
+                }
+                let mut apply =
+                    |group: usize, batch: matrixraft::peer_runtime::ApplicationBatch<'_>| {
+                        applied[group].extend(
+                            batch
+                                .iter()
+                                .filter(|entry| !entry.payload.is_empty())
+                                .map(|entry| entry.payload.to_vec()),
+                        );
+                        Ok(batch.len())
+                    };
+                let ready_started = Instant::now();
+                if shared {
+                    DurablePeer::process_ready_group_into(
+                        &mut peers,
+                        &coordinator,
+                        |group, _, batch| apply(group as usize - 1, batch),
+                        |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+                        &mut results,
+                    )
+                    .unwrap();
+                } else {
+                    results.extend(peers.iter_mut().enumerate().map(|(group, peer)| {
+                        peer.process_ready_batch(|batch| apply(group, batch))
+                    }));
+                }
+                if !inspect {
+                    ready_nanos += ready_started.elapsed().as_nanos() as u64;
+                }
+                let packets = results
+                    .drain(..)
+                    .enumerate()
+                    .flat_map(|(group, result)| {
+                        result
+                            .unwrap()
+                            .into_iter()
+                            .map(move |packet| (packet.to, group, packet.bytes))
+                    })
+                    .collect();
+                if !inspect {
+                    let after = ALLOCATIONS.get();
+                    allocations.calls += after.calls - before.calls;
+                    allocations.requested_bytes += after.requested_bytes - before.requested_bytes;
+                }
+                send(
+                    &mut stream,
+                    &GroupReply {
+                        packets,
+                        applied: if inspect {
+                            applied.clone()
+                        } else {
+                            Default::default()
+                        },
+                        applied_counts: std::array::from_fn(|group| applied[group].len()),
+                        barriers: if shared {
+                            coordinator.barriers()
+                        } else {
+                            peers
+                                .iter()
+                                .map(|peer| peer.persisted_wal_barriers().unwrap())
+                                .sum()
+                        },
+                        wal_bytes: peers
+                            .iter()
+                            .map(|peer| peer.persisted_wal_bytes().unwrap())
+                            .sum(),
+                        allocations,
+                        ready_nanos,
+                        leaders: std::array::from_fn(|group| peers[group].is_leader()),
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_wal_batches_two_tcp_quorums_and_recovers_after_process_restart() {
+        for count in [3, 5] {
+            for payload_bytes in [64, 4096] {
+                let independent = run_tcp_quorums(count, payload_bytes, false, false);
+                let shared = run_tcp_quorums(count, payload_bytes, true, false);
+                assert_eq!(
+                    shared, independent,
+                    "batching changed WAL growth or traffic with {count} voters and {payload_bytes}-byte writes",
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run explicitly to measure one five-voter two-quorum configuration"]
+    fn five_voter_shared_quorum_measurements() {
+        let shared = std::env::var_os("MATRIXRAFT_BENCH_INDEPENDENT_QUORUM_WALS").is_none();
+        let sparse = std::env::var_os("MATRIXRAFT_BENCH_SPARSE_QUORUM_WRITES").is_some();
+        run_tcp_quorums(5, 4096, shared, sparse);
+    }
+
+    fn run_tcp_quorums(
+        count: u64,
+        payload_bytes: usize,
+        shared: bool,
+        sparse: bool,
+    ) -> (u64, usize, usize) {
+        let root = tempfile::tempdir().unwrap();
+        let start_voter = |id| {
+            let voter = Voter::start_child(
+                root.path(),
+                id,
+                count,
+                false,
+                false,
+                "shared_processes::child",
+            );
+            if !shared {
+                let _: GroupReply = voter.exchange(GroupRequest::UseIndependent);
+            }
+            voter
+        };
+        let start = || (1..=count).map(start_voter).collect::<Vec<_>>();
+        let parallel = std::env::var_os("MATRIXRAFT_BENCH_PARALLEL_QUORUM_DELIVERY").is_some();
+        let pump = |voters: &mut [Voter],
+                    mut packets: Vec<(u64, usize, Vec<u8>)>,
+                    unavailable: Option<u64>| {
+            let mut traffic = ReplicationTraffic::default();
+            for _ in 0..32 {
+                if packets.is_empty() {
+                    return traffic;
+                }
+                let mut incoming = vec![Vec::new(); voters.len()];
+                for (to, group, packet) in packets.drain(..) {
+                    if unavailable == Some(to) {
+                        continue;
+                    }
+                    traffic.packets += 1;
+                    traffic.encoded_bytes += packet.len();
+                    incoming[to as usize - 1].push((group, packet));
+                }
+                let deliveries = voters
+                    .iter_mut()
+                    .zip(incoming)
+                    .filter(|(_, packets)| !packets.is_empty());
+                if parallel {
+                    std::thread::scope(|scope| {
+                        let sends: Vec<_> = deliveries
+                            .map(|(voter, incoming)| {
+                                scope.spawn(move || {
+                                    voter.exchange::<GroupReply>(GroupRequest::Step(incoming))
+                                })
+                            })
+                            .collect();
+                        for send in sends {
+                            packets.extend(send.join().unwrap().packets);
+                        }
+                    });
+                } else {
+                    for (voter, incoming) in deliveries {
+                        let result: GroupReply = voter.exchange(GroupRequest::Step(incoming));
+                        packets.extend(result.packets);
+                    }
+                }
+            }
+            panic!("TCP packet exchange did not settle");
+        };
+        let mut voters = start();
+        let campaign: GroupReply = voters[0].exchange(GroupRequest::Campaign);
+        pump(&mut voters, campaign.packets, None);
+        let before: Vec<GroupReply> = voters
+            .iter()
+            .map(|voter| voter.exchange(GroupRequest::Inspect))
+            .collect();
+        const ROUNDS: u8 = 16;
+        let mut expected: [Vec<Vec<u8>>; 2] = Default::default();
+        let mut latencies = Vec::new();
+        let mut proposal_latencies = Vec::new();
+        let mut traffic = ReplicationTraffic::default();
+        let append_barriers = if shared || sparse { 1 } else { 2 };
+        for round in 0..ROUNDS {
+            let payloads = [
+                Some(vec![round; payload_bytes]),
+                (!sparse).then(|| vec![round + ROUNDS; payload_bytes]),
+            ];
+            let expected_counts = std::array::from_fn(|group| expected[group].len());
+            for (group, payload) in expected.iter_mut().zip(&payloads) {
+                group.extend(payload.iter().cloned());
+            }
+            let started = Instant::now();
+            let proposed: GroupReply = voters[0].exchange(GroupRequest::Propose(payloads));
+            proposal_latencies.push(started.elapsed());
+            assert_eq!(proposed.applied_counts, expected_counts);
+            assert_eq!(
+                proposed.barriers - before[0].barriers,
+                (u64::from(round) * 2 + 1) * append_barriers,
+            );
+            let exchange = pump(&mut voters, proposed.packets, None);
+            latencies.push(started.elapsed());
+            traffic.packets += exchange.packets;
+            traffic.encoded_bytes += exchange.encoded_bytes;
+        }
+        let mut wal_bytes = 0;
+        let mut total_barriers = 0;
+        let mut leader_barriers = 0;
+        let mut voter_ready_nanos = 0;
+        let mut allocations = PeerAllocations::default();
+        for (index, (voter, initial)) in voters.iter().zip(&before).enumerate() {
+            let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
+            assert_eq!(reply.applied, expected);
+            wal_bytes += reply.wal_bytes - initial.wal_bytes;
+            voter_ready_nanos += reply.ready_nanos - initial.ready_nanos;
+            let barriers = reply.barriers - initial.barriers;
+            total_barriers += barriers;
+            if index == 0 {
+                leader_barriers = barriers;
+            }
+            allocations.calls += reply.allocations.calls - initial.allocations.calls;
+            allocations.requested_bytes +=
+                reply.allocations.requested_bytes - initial.allocations.requested_bytes;
+        }
+        assert_eq!(leader_barriers, 2 * u64::from(ROUNDS) * append_barriers);
+        latencies.sort_unstable();
+        proposal_latencies.sort_unstable();
+        let submitted = ROUNDS as usize * if sparse { 1 } else { 2 } * payload_bytes;
+        let mode = if shared { "shared" } else { "independent" };
+        println!(
+            "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={ROUNDS} payload_bytes={payload_bytes} submitted_bytes={submitted} \
+             leader_barriers={leader_barriers} total_barriers={total_barriers} \
+             wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={}",
+            traffic.packets,
+            traffic.encoded_bytes,
+            allocations.calls,
+            allocations.requested_bytes,
+            voter_ready_nanos / 1000,
+            proposal_latencies[proposal_latencies.len() / 2 - 1].as_micros(),
+            latencies[latencies.len() / 2 - 1].as_micros(),
+            latencies.last().unwrap().as_micros(),
+        );
+        drop(voters);
+        let mut recovered = start();
+        for voter in &recovered {
+            let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
+            assert_eq!(reply.applied, expected);
+        }
+        let election: GroupReply = recovered[1].exchange(GroupRequest::Campaign);
+        pump(&mut recovered, election.packets, None);
+        let payloads = [vec![0xa1; payload_bytes], vec![0xb2; payload_bytes]];
+        for (group, payload) in expected.iter_mut().zip(&payloads) {
+            group.push(payload.clone());
+        }
+        let proposed: GroupReply = recovered[1].exchange(GroupRequest::Propose(payloads.map(Some)));
+        pump(&mut recovered, proposed.packets, None);
+        for voter in &recovered {
+            let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
+            assert_eq!(reply.applied, expected);
+        }
+        recovered[1].stop();
+        // Keep one candidate eligible so the two groups can elect the same
+        // replacement without depending on their randomized timeout order.
+        for (index, voter) in recovered.iter().enumerate() {
+            if index != 1 && index != 2 {
+                let _: GroupReply = voter.exchange(GroupRequest::HoldElections);
+            }
+        }
+        let mut elected = false;
+        for _ in 0..60 {
+            for index in 0..recovered.len() {
+                if index != 1 {
+                    let tick: GroupReply = recovered[index].exchange(GroupRequest::Tick);
+                    pump(&mut recovered, tick.packets, Some(2));
+                }
+            }
+            let candidate: GroupReply = recovered[2].exchange(GroupRequest::Inspect);
+            if candidate.leaders == [true; 2] {
+                elected = true;
+                break;
+            }
+        }
+        assert!(
+            elected,
+            "both groups must elect through their normal tick path"
+        );
+        let payloads = [vec![0xc3; payload_bytes], vec![0xd4; payload_bytes]];
+        for (group, payload) in expected.iter_mut().zip(&payloads) {
+            group.push(payload.clone());
+        }
+        let proposed: GroupReply = recovered[2].exchange(GroupRequest::Propose(payloads.map(Some)));
+        pump(&mut recovered, proposed.packets, Some(2));
+        for (index, voter) in recovered.iter().enumerate() {
+            if index != 1 {
+                let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
+                assert_eq!(reply.applied, expected);
+            }
+        }
+        recovered[1] = start_voter(2);
+        let stale: GroupReply = recovered[1].exchange(GroupRequest::Inspect);
+        for (applied, current) in stale.applied.iter().zip(&expected) {
+            assert_eq!(applied, &current[..current.len() - 1]);
+        }
+        for _ in 0..4 {
+            let heartbeat: GroupReply = recovered[2].exchange(GroupRequest::Tick);
+            pump(&mut recovered, heartbeat.packets, None);
+        }
+        for voter in &recovered {
+            let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
+            assert_eq!(reply.applied, expected);
+        }
+        (wal_bytes, traffic.packets, traffic.encoded_bytes)
+    }
+}
+#[derive(Default)]
+struct ReplicationTraffic {
+    packets: usize,
+    encoded_bytes: usize,
+}
+
+fn deliver(voters: &[Voter], packets: Vec<(u64, Vec<u8>)>) -> ReplicationTraffic {
+    deliver_excluding(voters, packets, None)
+}
+
+fn deliver_excluding(
+    voters: &[Voter],
+    packets: Vec<(u64, Vec<u8>)>,
+    unavailable: Option<u64>,
+) -> ReplicationTraffic {
+    let mut queue: VecDeque<_> = packets.into();
+    let mut traffic = ReplicationTraffic::default();
+    for _ in 0..10_000 {
+        let Some((to, bytes)) = queue.pop_front() else {
+            return traffic;
+        };
+        if unavailable == Some(to) {
+            continue;
+        }
+        traffic.packets += 1;
+        traffic.encoded_bytes += bytes.len();
         assert!((1..=voters.len() as u64).contains(&to));
         queue.extend(
             voters[to as usize - 1]
@@ -303,8 +1472,8 @@ fn deliver(voters: &[Voter], packets: Vec<(u64, Vec<u8>)>) {
     panic!("packet exchange did not settle");
 }
 
-fn deliver_batched(voters: &[Voter], mut packets: Vec<(u64, Vec<u8>)>) {
-    let mut delivered = 0;
+fn deliver_batched(voters: &[Voter], mut packets: Vec<(u64, Vec<u8>)>) -> ReplicationTraffic {
+    let mut traffic = ReplicationTraffic::default();
     while !packets.is_empty() {
         let mut destinations = BTreeMap::<u64, Vec<Vec<u8>>>::new();
         for (to, bytes) in std::mem::take(&mut packets) {
@@ -313,8 +1482,9 @@ fn deliver_batched(voters: &[Voter], mut packets: Vec<(u64, Vec<u8>)>) {
         }
         for (to, pending) in destinations {
             for batch in pending.chunks(16) {
-                delivered += batch.len();
-                assert!(delivered <= 10_000, "packet exchange did not settle");
+                traffic.packets += batch.len();
+                traffic.encoded_bytes += batch.iter().map(Vec::len).sum::<usize>();
+                assert!(traffic.packets <= 10_000, "packet exchange did not settle");
                 packets.extend(
                     voters[to as usize - 1]
                         .request(Request::StepBatch(batch.to_vec()))
@@ -323,6 +1493,7 @@ fn deliver_batched(voters: &[Voter], mut packets: Vec<(u64, Vec<u8>)>) {
             }
         }
     }
+    traffic
 }
 
 #[test]
@@ -557,13 +1728,24 @@ fn independent_tcp_bootstrap_data_only_voting_uses_only_data_election_votes() {
     }
 }
 
+fn report_benchmark_boundary(phase: &str, boundary: &str) {
+    if std::env::var_os("MATRIXRAFT_BENCH_REPORT_WINDOW").is_some() {
+        let micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        eprintln!("{phase}_{boundary}_unix_us={micros}");
+    }
+}
+
 fn run_durable_batch(
     count: u64,
     payload_bytes: usize,
+    proposals: usize,
     batch_size: usize,
     receive_batch: bool,
     multi_entry: bool,
-) -> u64 {
+) -> (u64, ReplicationTraffic, PeerAllocations) {
     let root = tempfile::tempdir().unwrap();
     let start = || {
         (1..=count)
@@ -579,49 +1761,498 @@ fn run_durable_batch(
         }
     };
     exchange(&voters, voters[0].request(Request::Campaign).packets);
-    let wal_bytes = || {
+    let before: Vec<_> = voters
+        .iter()
+        .map(|voter| voter.request(Request::Inspect))
+        .collect();
+    let expected: Vec<_> = (0..proposals)
+        .map(|value| vec![value as u8; payload_bytes])
+        .collect();
+    let mut traffic = ReplicationTraffic::default();
+    let mut exchange_times = Vec::new();
+    let mut commit_times = Vec::new();
+    let direct = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_WRITES").is_some();
+    let remote_allocations = std::env::var_os("MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS").is_some();
+    if remote_allocations {
+        assert!(std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_none());
+        for voter in &voters {
+            voter.request(Request::StartProcessAllocations);
+        }
+    }
+    if direct {
+        for voter in &voters[1..] {
+            voter.connection.borrow_mut().take();
+        }
+    }
+    let process_counters = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").map(|_| {
         (1..=count)
-            .map(|id| {
-                std::fs::metadata(root.path().join(format!("{id}.wal")))
-                    .unwrap()
-                    .len()
-            })
-            .sum::<u64>()
-    };
-    let before = wal_bytes();
-    let expected: Vec<_> = (0..32u8).map(|value| vec![value; payload_bytes]).collect();
+            .map(|id| root.path().join(format!("{id}.alloc")))
+            .collect::<Vec<_>>()
+    });
+    if let Some(paths) = &process_counters {
+        for path in paths {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(&1u64.to_le_bytes())
+                .unwrap();
+        }
+    }
+    report_benchmark_boundary("workload", "start");
     for entries in expected.chunks(batch_size) {
-        let request = if multi_entry {
-            Request::ProposeGroup(entries.to_vec())
-        } else if batch_size == 1 {
-            Request::Propose(entries[0].clone())
+        let started = Instant::now();
+        let batch = if direct {
+            let (committed, traffic) = voters[0].direct_write(entries, multi_entry);
+            commit_times.push(committed);
+            traffic
         } else {
-            Request::ProposeBatch(entries.to_vec())
+            let request = if multi_entry {
+                Request::ProposeGroup(entries.to_vec())
+            } else if batch_size == 1 {
+                Request::Propose(entries[0].clone())
+            } else {
+                Request::ProposeBatch(entries.to_vec())
+            };
+            let reply = voters[0].request(request);
+            exchange(&voters, reply.packets)
         };
-        exchange(&voters, voters[0].request(request).packets);
+        exchange_times.push(started.elapsed());
+        traffic.packets += batch.packets;
+        traffic.encoded_bytes += batch.encoded_bytes;
     }
-    for voter in &voters {
-        assert_eq!(voter.request(Request::Inspect).applied, expected);
+    report_benchmark_boundary("workload", "end");
+    if let Some(paths) = process_counters {
+        for path in &paths {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(&0u64.to_le_bytes())
+                .unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut calls = 0;
+        let mut bytes = 0;
+        for path in paths {
+            let record = std::fs::read(path).unwrap();
+            assert_eq!(record.len(), 24);
+            calls += u64::from_le_bytes(record[8..16].try_into().unwrap());
+            bytes += u64::from_le_bytes(record[16..24].try_into().unwrap());
+        }
+        assert!(calls > 0 && bytes > 0);
+        println!(
+            "process_allocation_voters={count} proposals={proposals} \
+             allocation_calls={calls} requested_allocation_bytes={bytes}"
+        );
     }
-    let growth = wal_bytes() - before;
+    if direct {
+        voters[0].request(Request::CloseDirectPeers);
+    }
+    if remote_allocations {
+        let mut total = PeerAllocations::default();
+        for voter in &voters {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            total.calls += sample.calls;
+            total.requested_bytes += sample.requested_bytes;
+        }
+        assert!(total.calls > 0 && total.requested_bytes > 0);
+        println!(
+            "remote_process_allocation_voters={count} proposals={proposals} allocation_calls={} requested_allocation_bytes={}",
+            total.calls, total.requested_bytes
+        );
+    }
+    let mut allocations = PeerAllocations::default();
+    let mut growth = 0;
+    for (voter, initial) in voters.iter().zip(before) {
+        let reply = voter.request(Request::Inspect);
+        assert_eq!(reply.applied, expected);
+        growth += reply.logical_wal_bytes.unwrap() - initial.logical_wal_bytes.unwrap();
+        let before = initial.allocations.unwrap();
+        let after = reply.allocations.unwrap();
+        allocations.calls += after.calls - before.calls;
+        allocations.requested_bytes += after.requested_bytes - before.requested_bytes;
+    }
+    assert!(allocations.calls > 0 && allocations.requested_bytes > 0);
     // Kill every process without a graceful flush; acknowledged WAL writes must survive.
     drop(voters);
     let recovered = start();
     for voter in &recovered {
         assert_eq!(voter.request(Request::Inspect).applied, expected);
     }
-    growth
+    exchange_times.sort_unstable();
+    if direct {
+        commit_times.sort_unstable_by_key(|sample| sample.client_time);
+        let p50 = &commit_times[(commit_times.len() - 1) / 2];
+        let p99 = &commit_times[(commit_times.len() * 99).div_ceil(100) - 1];
+        let slowest = commit_times.last().unwrap();
+        println!(
+            "client_quorum_samples={} client_quorum_p50_us={} client_quorum_p99_us={}",
+            commit_times.len(),
+            p50.client_time.as_micros(),
+            p99.client_time.as_micros(),
+        );
+        let phases: [(&str, fn(&QuorumMeasurement) -> u128); 3] = [
+            ("initial_ready", |sample| {
+                u128::from(sample.initial_ready_us)
+            }),
+            ("post_ready", |sample| u128::from(sample.post_ready_us)),
+            ("outside_ready", |sample| {
+                sample.client_time.as_micros().saturating_sub(
+                    u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us),
+                )
+            }),
+        ];
+        let mut values = Vec::with_capacity(commit_times.len());
+        for (phase, read) in phases {
+            values.clear();
+            values.extend(commit_times.iter().map(read));
+            values.sort_unstable();
+            println!(
+                "quorum_latency_phase phase={phase} samples={} p50_us={} p99_us={} max_us={}",
+                values.len(),
+                values[(values.len() - 1) / 2],
+                values[(values.len() * 99).div_ceil(100) - 1],
+                values.last().unwrap(),
+            );
+        }
+        for (rank, sample) in [("p50", p50), ("p99", p99), ("max", slowest)] {
+            let client = sample.client_time.as_micros();
+            let measured = u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us);
+            println!(
+                "quorum_latency_component rank={rank} client_us={client} \
+                 initial_ready_us={} post_ready_us={} outside_ready_us={} ready_started_unix_us={}",
+                sample.initial_ready_us,
+                sample.post_ready_us,
+                client.saturating_sub(measured),
+                sample.ready_started_unix_us,
+            );
+        }
+    }
+    let submitted_bytes = expected.len() * payload_bytes;
+    println!(
+        "voters={count} payload={payload_bytes} entries_per_exchange={batch_size} \
+         receive_batch={receive_batch} grouped={multi_entry} direct={direct} samples={} \
+         proposals={} submitted_bytes={submitted_bytes} \
+         wal_growth_bytes={growth} wal_bytes_per_payload_byte={:.4} \
+         raft_packets={} raft_bytes={} raft_bytes_per_payload_byte={:.4} \
+         peer_allocation_calls={} peer_allocation_requested_bytes={} \
+         router_exchange_p50_us={} router_exchange_p99_us={} router_exchange_max_us={}",
+        exchange_times.len(),
+        expected.len(),
+        growth as f64 / submitted_bytes as f64,
+        traffic.packets,
+        traffic.encoded_bytes,
+        traffic.encoded_bytes as f64 / submitted_bytes as f64,
+        allocations.calls,
+        allocations.requested_bytes,
+        exchange_times[(exchange_times.len() - 1) / 2].as_micros(),
+        exchange_times[(exchange_times.len() * 99).div_ceil(100) - 1].as_micros(),
+        exchange_times.last().unwrap().as_micros(),
+    );
+    (growth, traffic, allocations)
+}
+
+#[test]
+#[ignore = "run explicitly to measure three-voter writes around leader failover"]
+fn three_voter_write_failover_measurements() {
+    let root = tempfile::tempdir().unwrap();
+    let start = |id| Voter::start(root.path(), id, 3);
+    let mut voters: Vec<_> = (1..=3).map(start).collect();
+    deliver(&voters, voters[0].request(Request::Campaign).packets);
+
+    let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
+    let mut state = 0x6a09_e667_f3bc_c909_u64;
+    let mut payload = |value| {
+        let mut bytes = vec![value; 4096];
+        if random_payloads {
+            for chunk in bytes.as_chunks_mut::<8>().0 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+        }
+        bytes
+    };
+    let mut expected = Vec::with_capacity(513);
+    for round in 0..256 {
+        let payload = payload(round as u8);
+        deliver(
+            &voters,
+            voters[0].request(Request::Propose(payload.clone())).packets,
+        );
+        expected.push(payload);
+    }
+    for voter in &voters {
+        assert_eq!(voter.request(Request::Inspect).applied, expected);
+    }
+
+    let failed_at = Instant::now();
+    voters[0].stop();
+    let stop_us = failed_at.elapsed().as_micros();
+    for voter in &voters[1..] {
+        voter.request(Request::SuppressDirectVoter(Some(1)));
+    }
+    let tick_ms = election_tick_millis();
+    let probe_interval = Duration::from_millis(100);
+    let probe = payload(0x5a);
+    let mut attempts = 0;
+    let (leader, first_ack) = (0..=60)
+        .find_map(|slot| {
+            let deadline = failed_at + probe_interval * slot;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            if slot != 0 && (u64::from(slot) * 100).is_multiple_of(tick_ms) {
+                for voter in &voters[1..] {
+                    deliver_excluding(&voters, voter.request(Request::Tick).packets, Some(1));
+                }
+            }
+            (1..voters.len()).find_map(|index| {
+                for (other, voter) in voters.iter().enumerate().skip(1) {
+                    if other != index {
+                        voter.connection.borrow_mut().take();
+                    }
+                }
+                attempts += 1;
+                let started = failed_at.elapsed();
+                voters[index]
+                    .try_direct_write(std::slice::from_ref(&probe), false)
+                    .map(|(measurement, _)| (index, started + measurement.client_time))
+            })
+        })
+        .expect("a surviving voter must acknowledge a write after election");
+    expected.push(probe);
+    println!(
+        "failed_voter=1 replacement={} tick_ms={tick_ms} stop_us={stop_us} first_write_ack_us={} probe_attempts={attempts}",
+        leader + 1,
+        first_ack.as_micros(),
+    );
+
+    voters[leader].request(Request::CloseDirectPeers);
+    let remote_allocations = std::env::var_os("MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS").is_some();
+    let before: Vec<_> = voters[1..]
+        .iter()
+        .map(|voter| voter.request(Request::Inspect).logical_wal_bytes.unwrap())
+        .collect();
+    for (index, voter) in voters.iter().enumerate().skip(1) {
+        if remote_allocations {
+            voter.request(Request::StartProcessAllocations);
+        }
+        if index != leader {
+            voter.connection.borrow_mut().take();
+        }
+    }
+    report_benchmark_boundary("workload", "start");
+    let mut timings = Vec::with_capacity(256);
+    for round in 0..256 {
+        let payload = payload((round as u8).wrapping_add(1));
+        let (measurement, _) = voters[leader].direct_write(std::slice::from_ref(&payload), false);
+        timings.push(measurement.client_time);
+        expected.push(payload);
+    }
+    report_benchmark_boundary("workload", "end");
+    voters[leader].request(Request::CloseDirectPeers);
+    let mut allocations = PeerAllocations::default();
+    let mut wal_growth = 0;
+    for (voter, prior) in voters[1..].iter().zip(before) {
+        if remote_allocations {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            allocations.calls += sample.calls;
+            allocations.requested_bytes += sample.requested_bytes;
+        }
+        let inspected = voter.request(Request::Inspect);
+        wal_growth += inspected.logical_wal_bytes.unwrap() - prior;
+        assert_eq!(inspected.applied, expected);
+    }
+    println!("post_failover_wal_growth_bytes={wal_growth}");
+    if remote_allocations {
+        assert!(allocations.calls > 0);
+        println!(
+            "post_failover_allocation_calls={} post_failover_allocation_requested_bytes={}",
+            allocations.calls, allocations.requested_bytes,
+        );
+    }
+    let checkpoint = std::env::var_os("MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP").is_some();
+    let file_backed = checkpoint && std::env::var_os("MATRIXRAFT_BENCH_FILE_CHECKPOINT").is_some();
+    let checkpoint_writes = expected.len();
+    if checkpoint {
+        let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT").is_some();
+        let reply = voters[leader].request(Request::CreateCheckpoint {
+            compress,
+            file_backed,
+        });
+        println!(
+            "checkpoint_compression_requested={compress} random_payloads={random_payloads} stored_checkpoint_bytes={}",
+            reply.checkpoint_bytes.unwrap(),
+        );
+    }
+    if file_backed {
+        for (index, voter) in voters.iter().enumerate().skip(1) {
+            if index != leader {
+                voter.connection.borrow_mut().take();
+            }
+        }
+        for round in 0..16 {
+            let write = payload(0xa0 + round);
+            voters[leader].direct_write(std::slice::from_ref(&write), false);
+            expected.push(write);
+        }
+        voters[leader].request(Request::CloseDirectPeers);
+    }
+    let measure_rejoin =
+        remote_allocations && std::env::var_os("MATRIXRAFT_PROCESS_TEST_ALLOC_ON_REOPEN").is_some();
+    let mut catchup_before = Vec::new();
+    if measure_rejoin {
+        catchup_before.push(PeerAllocations::default());
+        for voter in &voters[1..] {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            catchup_before.push(sample);
+            voter.request(Request::StartProcessAllocations);
+        }
+    }
+    if checkpoint {
+        voters[leader].request(Request::SuppressDirectVoter(None));
+    }
+    report_benchmark_boundary("snapshot", "start");
+    let rejoin_started = Instant::now();
+    voters[0] = start(1);
+    let tick_interval = Duration::from_millis(tick_ms);
+    let mut catchup_traffic = ReplicationTraffic::default();
+    let caught_up = (1..=30).any(|tick| {
+        let deadline = rejoin_started + tick_interval * tick;
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let delivered = if checkpoint {
+            for (index, voter) in voters.iter().enumerate() {
+                if index != leader {
+                    voter.connection.borrow_mut().take();
+                }
+            }
+            let delivered = voters[leader].direct_tick();
+            voters[leader].request(Request::CloseDirectPeers);
+            delivered
+        } else {
+            deliver(&voters, voters[leader].request(Request::Tick).packets)
+        };
+        catchup_traffic.packets += delivered.packets;
+        catchup_traffic.encoded_bytes += delivered.encoded_bytes;
+        voters[0].request(Request::AppliedCount).applied_count == Some(expected.len())
+    });
+    assert!(caught_up, "the restarted voter must catch up");
+    let catchup_us = rejoin_started.elapsed().as_micros();
+    report_benchmark_boundary("snapshot", "end");
+    if measure_rejoin {
+        let mut growth = PeerAllocations::default();
+        for (voter, baseline) in voters.iter().zip(catchup_before) {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            growth.calls += sample.calls - baseline.calls;
+            growth.requested_bytes += sample.requested_bytes - baseline.requested_bytes;
+        }
+        assert!(growth.calls > 0);
+        println!(
+            "catchup_allocation_calls={} catchup_allocation_requested_bytes={}",
+            growth.calls, growth.requested_bytes,
+        );
+    }
+    let recovered = voters[0].request(Request::Inspect);
+    assert_eq!(recovered.applied, expected);
+    let restored = recovered.snapshot_restores.unwrap();
+    assert_eq!(restored.restores, usize::from(checkpoint));
+    if checkpoint {
+        assert_eq!(restored.writes, checkpoint_writes);
+    }
+    println!("rejoin_snapshot_restores={}", restored.restores);
+    println!(
+        "rejoin_checkpoint_writes={} retained_tail_writes={} file_backed_checkpoint={file_backed}",
+        restored.writes,
+        if checkpoint {
+            expected.len() - checkpoint_writes
+        } else {
+            0
+        },
+    );
+    println!(
+        "observed_catchup_us={catchup_us} applied_writes={}",
+        expected.len()
+    );
+    println!(
+        "catchup_raft_packets={} catchup_raft_bytes={} submitted_payload_bytes={}",
+        catchup_traffic.packets,
+        catchup_traffic.encoded_bytes,
+        expected.iter().map(Vec::len).sum::<usize>(),
+    );
+    timings.sort_unstable();
+    println!(
+        "post_failover_writes={} client_quorum_p99_us={} caught_up_voters=3",
+        timings.len(),
+        timings[(timings.len() * 99).div_ceil(100) - 1].as_micros(),
+    );
+}
+
+#[test]
+#[ignore = "run explicitly to measure a matched single-key write workload"]
+fn three_voter_single_key_write_measurements() {
+    run_durable_batch(3, 4096, 256, 1, false, false);
+}
+
+fn five_voter_payload_bytes() -> usize {
+    std::env::var("MATRIXRAFT_BENCH_PAYLOAD_BYTES").map_or(4096, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|size| (1..=4096).contains(size))
+            .expect("MATRIXRAFT_BENCH_PAYLOAD_BYTES must be between 1 and 4096")
+    })
+}
+
+#[test]
+#[ignore = "run explicitly to measure a matched five-voter write workload"]
+fn five_voter_single_key_write_measurements() {
+    let proposals = std::env::var("MATRIXRAFT_BENCH_PROPOSALS").map_or(256, |value| {
+        // Inspect returns the full applied log in an 8 MiB JSON frame.
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|count| (1..=512).contains(count))
+            .expect("MATRIXRAFT_BENCH_PROPOSALS must be between 1 and 512")
+    });
+    run_durable_batch(5, five_voter_payload_bytes(), proposals, 1, false, false);
+}
+
+#[test]
+#[ignore = "run explicitly to measure grouped five-voter writes"]
+fn five_voter_grouped_write_measurements() {
+    run_durable_batch(5, five_voter_payload_bytes(), 512, 16, true, true);
+}
+
+#[test]
+#[ignore = "run explicitly to measure coalesced independent five-voter writes"]
+fn five_voter_coalesced_write_measurements() {
+    run_durable_batch(5, five_voter_payload_bytes(), 512, 16, true, false);
 }
 
 #[test]
 fn independent_tcp_voters_commit_and_recover_after_process_restart() {
-    // Logical WAL growth only: the loopback router is not a throughput benchmark.
+    // The loopback router serializes delivery, so exchange timings are diagnostic.
     for count in [3, 5, 9] {
         for payload_bytes in [64, 4096] {
-            let single = run_durable_batch(count, payload_bytes, 1, false, false);
-            let batched = run_durable_batch(count, payload_bytes, 16, false, false);
-            let receive_batched = run_durable_batch(count, payload_bytes, 16, true, false);
-            let grouped = run_durable_batch(count, payload_bytes, 16, true, true);
+            let (single, _, _) = run_durable_batch(count, payload_bytes, 32, 1, false, false);
+            let (batched, _, _) = run_durable_batch(count, payload_bytes, 32, 16, false, false);
+            let (receive_batched, receive_traffic, receive_allocations) =
+                run_durable_batch(count, payload_bytes, 32, 16, true, false);
+            let (grouped, grouped_traffic, grouped_allocations) =
+                run_durable_batch(count, payload_bytes, 32, 16, true, true);
             println!(
                 "voters={count} payload={payload_bytes} single_wal={single} leader_batched_wal={batched} all_batched_wal={receive_batched} grouped_wal={grouped}"
             );
@@ -634,6 +2265,10 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
                 "receive batching did not reduce aggregate WAL growth"
             );
             assert!(grouped <= receive_batched);
+            assert!(grouped_traffic.packets < receive_traffic.packets);
+            assert!(grouped_traffic.encoded_bytes < receive_traffic.encoded_bytes);
+            assert!(grouped_allocations.calls < receive_allocations.calls);
+            assert!(grouped_allocations.requested_bytes < receive_allocations.requested_bytes);
         }
     }
 }

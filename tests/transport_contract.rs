@@ -1004,29 +1004,38 @@ fn tcp_transport_round_trips_append_snapshot_vote_and_read_index() {
     assert!(!read.safe);
     assert_eq!(read.reason, "not_leader");
 
-    let snapshot = transport
-        .install_snapshot(
-            2,
-            InstallSnapshotRequest {
-                group_id: 3,
-                term: 1,
-                leader_id: 1,
-                chunk: SnapshotChunk {
-                    meta: SnapshotMetadata {
-                        snapshot_id: "tcp-snap".to_string(),
-                        last_log_id: LogId { term: 1, index: 4 },
-                        membership: vec![1, 2, 3],
-                        members: Vec::new(),
-                        payload_bytes: 0,
+    let data = [vec![7; 32 * 1024], vec![9; 32 * 1024], b"state".to_vec()];
+    let meta = SnapshotMetadata {
+        snapshot_id: "tcp-snap".to_string(),
+        last_log_id: LogId { term: 1, index: 4 },
+        membership: vec![1, 2, 3],
+        members: Vec::new(),
+        payload_bytes: data.iter().map(|chunk| chunk.len() as u64).sum(),
+    };
+    let mut offset = 0;
+    for (index, data) in data.into_iter().enumerate() {
+        let length = data.len() as u64;
+        let snapshot = transport
+            .install_snapshot(
+                2,
+                InstallSnapshotRequest {
+                    group_id: 3,
+                    term: 1,
+                    leader_id: 1,
+                    chunk: SnapshotChunk {
+                        meta: meta.clone(),
+                        offset,
+                        data,
+                        done: index == 2,
                     },
-                    offset: 0,
-                    data: b"state".to_vec(),
-                    done: true,
                 },
-            },
-        )
-        .expect("snapshot over tcp");
-    assert!(snapshot.accepted);
+            )
+            .expect("snapshot chunk over tcp");
+        assert!(snapshot.accepted);
+        offset += length;
+        assert_eq!(snapshot.next_offset, offset);
+        assert_eq!(transport.idle_connections(2), 1);
+    }
     assert_eq!(
         cluster
             .lock()
@@ -1036,6 +1045,26 @@ fn tcp_transport_round_trips_append_snapshot_vote_and_read_index() {
             .last_snapshot_index,
         4
     );
+    let suffix = transport
+        .append_entries(
+            2,
+            AppendEntriesRequest {
+                group_id: 3,
+                term: 1,
+                leader_id: 1,
+                prev_log_id: Some(meta.last_log_id),
+                entries: vec![LogEntry {
+                    log_id: LogId { term: 1, index: 5 },
+                    payload: b"after snapshot".to_vec(),
+                    is_command: true,
+                }],
+                leader_commit: 5,
+                lease_epoch: 0,
+            },
+        )
+        .expect("tail append over tcp");
+    assert!(suffix.success);
+    assert_eq!(suffix.match_index, 5);
 
     server.shutdown().expect("shutdown server");
 }

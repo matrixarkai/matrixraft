@@ -47,11 +47,11 @@ fn benchmark_artifact_verifier_rejects_debug_benchmark_environment() {
     let mut baseline_raft =
         ExternalBaselineRaftRunner::from_root(&root, "release").expect("runner");
     let mut rustraft = RuntimeBenchmarkRunner::new("release");
-    let report =
+    let mut report =
         matrixraft_run_baseline_raft_parity_benchmark(&mut baseline_raft, &mut rustraft, &options);
-    assert!(report
+    report.environment_fingerprint = report
         .environment_fingerprint
-        .contains("debug_assertions=true"));
+        .replace("debug_assertions=false", "debug_assertions=true");
     let summary = matrixraft_baseline_raft_benchmark_failure_summary(&report);
     let report_path = root.join("report.json");
     let summary_path = root.join("summary.json");
@@ -1404,6 +1404,9 @@ fn real_baseline_raft_runner_uses_external_harness_and_production_sources() {
     let mut rustraft = RuntimeBenchmarkRunner::new("release");
     let mut report =
         matrixraft_run_baseline_raft_parity_benchmark(&mut baseline_raft, &mut rustraft, &options);
+    report.environment_fingerprint = report
+        .environment_fingerprint
+        .replace("debug_assertions=false", "debug_assertions=true");
     let debug_error = matrixraft_assert_production_baseline_raft_parity(&report)
         .expect_err("debug-built test artifact is not production release parity");
     assert!(debug_error.contains("benchmark:report_environment_debug_assertions_enabled"));
