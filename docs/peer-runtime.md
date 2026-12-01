@@ -1234,6 +1234,8 @@ direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
 enable `MATRIXRAFT_BENCH_EARLY_SEND` for parallel voter dispatch. The benchmark
 checks that reads wait for quorum confirmation and that they leave the WAL
 unchanged. It reports the full read-set exchange latency and voter traffic.
+The `read_quorum_p99_us` line measures leader-side time from Ready processing
+until every read in the set is confirmed, before the remaining replies drain.
 
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set

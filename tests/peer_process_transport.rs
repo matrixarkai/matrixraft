@@ -114,6 +114,8 @@ struct Reply {
     reads: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_read_traffic: Option<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_quorum_us: Option<u128>,
     packets: Vec<(u64, Vec<u8>)>,
     applied: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -688,12 +690,23 @@ fn peer_transport_child() {
             let mut packets = collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
             let ready_finished = direct.then(Instant::now);
             let mut post_ready_us = 0;
+            let mut read_quorum_us = None;
             let direct_traffic = direct.then(|| {
                 assert!(!write || binary, "direct writes require two binary replies");
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
                 let mut traffic = ReplicationTraffic::default();
                 let mut acknowledged = !write;
                 loop {
+                    if direct_read
+                        && read_quorum_us.is_none()
+                        && peer.poll_read(*reads.last().unwrap()).unwrap()
+                    {
+                        assert!(reads[..reads.len() - 1]
+                            .iter()
+                            .all(|token| peer.poll_read(*token).unwrap()));
+                        assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
+                        read_quorum_us = Some(ready_started.unwrap().elapsed().as_micros());
+                    }
                     if !acknowledged && applied.len() == applied_before + direct_count {
                         post_ready_us = ready_finished.unwrap().elapsed().as_micros() as u64;
                         send_frame(&mut stream, Some(COMMITTED_WRITE), &[]);
@@ -756,8 +769,10 @@ fn peer_transport_child() {
                 (traffic.packets, traffic.encoded_bytes)
             });
             if direct_read {
-                assert!(reads.iter().all(|token| peer.poll_read(*token).unwrap()));
-                assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
+                assert!(
+                    read_quorum_us.is_some(),
+                    "read exchange did not reach quorum"
+                );
             }
             if !inspect {
                 let after = ALLOCATIONS.get();
@@ -786,6 +801,7 @@ fn peer_transport_child() {
                 &Reply {
                     reads,
                     direct_read_traffic: direct_traffic.filter(|_| direct_read),
+                    read_quorum_us,
                     packets,
                     applied: if let Some(range) = inspect_range {
                         applied[range].to_vec()
@@ -948,6 +964,7 @@ impl Voter {
                     Reply {
                         reads: Vec::new(),
                         direct_read_traffic: None,
+                        read_quorum_us: None,
                         packets: reply
                             .packets
                             .into_iter()
@@ -2386,6 +2403,7 @@ fn five_voter_read_index_measurements() {
         voter.connection.borrow_mut().take();
     }
     let mut times = Vec::new();
+    let mut quorum_times = Vec::new();
     let mut packets = 0;
     let mut bytes = 0;
     report_benchmark_boundary("workload", "start");
@@ -2394,6 +2412,7 @@ fn five_voter_read_index_measurements() {
         let reply = leader.request(Request::DirectReads(width));
         assert_eq!(reply.reads.len(), width);
         times.push(start.elapsed());
+        quorum_times.push(reply.read_quorum_us.unwrap());
         let (packet_count, byte_count) = reply.direct_read_traffic.unwrap();
         packets += packet_count;
         bytes += byte_count;
@@ -2422,12 +2441,15 @@ fn five_voter_read_index_measurements() {
         );
     }
     times.sort_unstable();
+    quorum_times.sort_unstable();
+    let p99 = (times.len() * 99).div_ceil(100) - 1;
     println!(
         "read_sets={} reads={} p99_us={} voter_packets={packets} voter_bytes={bytes} wal_growth=0",
         times.len(),
         times.len() * width,
-        times[(times.len() * 99).div_ceil(100) - 1].as_micros()
+        times[p99].as_micros()
     );
+    println!("read_quorum_p99_us={}", quorum_times[p99]);
 }
 
 fn benchmark_read_width() -> usize {
