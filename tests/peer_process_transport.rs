@@ -114,7 +114,7 @@ struct Reply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reads: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    direct_read_traffic: Option<(usize, usize)>,
+    direct_traffic: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_quorum_us: Option<u128>,
     packets: Vec<(u64, Vec<u8>)>,
@@ -551,7 +551,9 @@ fn peer_transport_child() {
             };
             let write = direct_count != 0;
             let direct_read = matches!(&request, Request::DirectReads(_));
-            let direct = write || direct_read || matches!(&request, Request::DirectTick);
+            let direct = write
+                || direct_read
+                || matches!(&request, Request::DirectTick | Request::TransferLeader(_));
             if write && !peer.is_leader() {
                 send_frame(&mut stream, Some(WRITE_NOT_LEADER), &[]);
                 continue;
@@ -804,7 +806,7 @@ fn peer_transport_child() {
                 &mut stream,
                 &Reply {
                     reads,
-                    direct_read_traffic: direct_traffic.filter(|_| direct_read),
+                    direct_traffic,
                     read_quorum_us,
                     packets,
                     applied: if let Some(range) = inspect_range {
@@ -967,7 +969,7 @@ impl Voter {
                     let reply = exchange_binary(stream, tag, bytes);
                     Reply {
                         reads: Vec::new(),
-                        direct_read_traffic: None,
+                        direct_traffic: None,
                         read_quorum_us: None,
                         packets: reply
                             .packets
@@ -2431,7 +2433,7 @@ fn five_voter_read_index_measurements() {
         times.push(settled);
         client_times.push(acknowledged);
         quorum_times.push(reply.read_quorum_us.unwrap());
-        let (packet_count, byte_count) = reply.direct_read_traffic.unwrap();
+        let (packet_count, byte_count) = reply.direct_traffic.unwrap();
         packets += packet_count;
         bytes += byte_count;
     }
@@ -2509,16 +2511,15 @@ fn five_voter_leader_transfer_measurements() {
             .collect();
         voters[leader].direct_write(&writes, false);
         expected.extend(writes);
-        voters[leader].request(Request::CloseDirectPeers);
-
         let target = (leader + 1) % voters.len();
         let started = Instant::now();
         let handoff = voters[leader].request(Request::TransferLeader((target + 1) as u64));
-        let traffic = deliver(&voters, handoff.packets);
-        transfer_packets += traffic.packets;
-        transfer_bytes += traffic.encoded_bytes;
+        assert!(handoff.packets.is_empty());
+        let (packets, bytes) = handoff.direct_traffic.unwrap();
+        transfer_packets += packets;
+        transfer_bytes += bytes;
+        voters[leader].request(Request::CloseDirectPeers);
         let probe = vec![vec![42; 64]];
-        assert!(voters[leader].try_direct_write(&probe, false).is_none());
         for (index, voter) in voters.iter().enumerate() {
             if index != target {
                 voter.connection.borrow_mut().take();
@@ -2527,8 +2528,9 @@ fn five_voter_leader_transfer_measurements() {
         let before_probe = started.elapsed();
         let (acknowledgment, _) = voters[target].direct_write(&probe, false);
         transfers.push(before_probe + acknowledgment.client_time);
-        expected.extend(probe);
         voters[target].request(Request::CloseDirectPeers);
+        assert!(voters[leader].try_direct_write(&probe, false).is_none());
+        expected.extend(probe);
         leader = target;
     }
     for voter in &voters {

@@ -1242,6 +1242,7 @@ The controller drains each exchange before submitting the next set.
 Run `five_voter_leader_transfer_measurements` to rotate leadership between
 five live voters. Each round commits eight writes before requesting the
 handoff and measures until the first write is acknowledged by the new leader.
+The old leader drives the handoff exchange directly with its peers.
 The benchmark verifies that the old leader rejects a post-transfer write and
 that every voter recovers the complete history after restart.
 
