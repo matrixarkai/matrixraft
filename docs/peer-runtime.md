@@ -1245,6 +1245,10 @@ handoff and measures until the first write is acknowledged by the new leader.
 The old leader drives the handoff exchange directly with its peers.
 The benchmark verifies that the old leader rejects a post-transfer write and
 that every voter recovers the complete history after restart.
+The `transfer_tail_exchange_us` line breaks down the p99 sample into the
+handoff exchange, connection turnover, and first write acknowledgment. Its
+`target_observed_us` field measures from Ready processing until the old
+leader learns the target's leader ID.
 
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
