@@ -1229,6 +1229,12 @@ For `five_voter_coalesced_write_measurements`, set
 writes. The default is 32 sets. The benchmark compares the complete applied
 history on each voter before and after restarting every voter.
 
+Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
+direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
+enable `MATRIXRAFT_BENCH_EARLY_SEND` for parallel voter dispatch. The benchmark
+checks that reads wait for quorum confirmation and that they leave the WAL
+unchanged. It reports the full read-set exchange latency and voter traffic.
+
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
 `BASELINE_RAFT_NATIVE_VOTER_HOSTS` to the five service hostnames or IPv4 addresses
