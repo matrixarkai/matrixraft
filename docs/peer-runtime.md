@@ -1223,8 +1223,11 @@ use the corresponding `quorum_latency_component` row.
 
 Set `MATRIXRAFT_BENCH_PAYLOAD_BYTES` to choose the payload size in bytes for the
 five-voter single-key, coalesced, and grouped write runs. The default is 4096.
-Use the same payload size in the
-baseline adapter when comparing amplification.
+Use the same payload size in the baseline adapter when comparing amplification.
+For `five_voter_coalesced_write_measurements`, set
+`MATRIXRAFT_BENCH_WRITE_SETS` to choose between 1 and 256 sets of 16 independent
+writes. The default is 32 sets. The benchmark compares the complete applied
+history on each voter before and after restarting every voter.
 
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
