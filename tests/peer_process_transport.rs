@@ -2595,11 +2595,27 @@ fn four_voter_learner_promotion_measurements() {
     assert_eq!(membership.voters, vec![1, 2, 3]);
     assert_eq!(membership.learners, vec![4]);
     let checkpoint = voters[0].request(Request::CreateCheckpoint {
-        compress: false,
+        compress: std::env::var_os("MATRIXRAFT_BENCH_COMPRESS_CHECKPOINT").is_some(),
         file_backed: true,
     });
+    let checkpoint_bytes = checkpoint.checkpoint_bytes.unwrap();
     deliver_excluding(&voters, checkpoint.packets, Some(4));
     voters.push(start(4));
+    let allocation_paths = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").map(|_| {
+        (1..=4)
+            .map(|id| root.path().join(format!("{id}.alloc")))
+            .collect::<Vec<_>>()
+    });
+    if let Some(paths) = &allocation_paths {
+        for path in paths {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all(&1u64.to_le_bytes())
+                .unwrap();
+        }
+    }
     let started = Instant::now();
     let mut catchup = ReplicationTraffic::default();
     let promoted = (0..100).any(|_| {
@@ -2621,6 +2637,23 @@ fn four_voter_learner_promotion_measurements() {
     });
     assert!(promoted, "the recovered learner must become a voter");
     let promotion_us = started.elapsed().as_micros();
+    if let Some(paths) = allocation_paths {
+        let mut calls = 0;
+        let mut bytes = 0;
+        for path in paths {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .write_all(&0u64.to_le_bytes())
+                .unwrap();
+            let counters = std::fs::read(path).unwrap();
+            calls += u64::from_le_bytes(counters[8..16].try_into().unwrap());
+            bytes += u64::from_le_bytes(counters[16..24].try_into().unwrap());
+        }
+        assert!(calls > 0 && bytes > 0);
+        println!("catchup_allocation_calls={calls} catchup_allocation_requested_bytes={bytes}");
+    }
     let payload = vec![32; 4096];
     deliver(
         &voters,
@@ -2636,7 +2669,7 @@ fn four_voter_learner_promotion_measurements() {
         assert_eq!(reply.applied, expected);
     }
     println!(
-        "promotion_us={promotion_us} catchup_raft_packets={} catchup_raft_bytes={} verified_writes={}",
+        "promotion_us={promotion_us} checkpoint_bytes={checkpoint_bytes} catchup_raft_packets={} catchup_raft_bytes={} verified_writes={}",
         catchup.packets, catchup.encoded_bytes, expected.len()
     );
 }
