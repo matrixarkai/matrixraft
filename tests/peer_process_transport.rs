@@ -72,8 +72,14 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 #[derive(Serialize, Deserialize)]
 enum Request {
     Campaign,
-    TransferLeader { target: u64, direct: bool },
-    DriveTransfer(Vec<u8>),
+    TransferLeader {
+        target: u64,
+        direct: bool,
+    },
+    DriveTransfer {
+        packet: Vec<u8>,
+        probe: Option<Vec<u8>>,
+    },
     BeginReads(usize),
     DirectReads(usize),
     PollReads(Vec<u64>),
@@ -89,9 +95,15 @@ enum Request {
     Step(Vec<u8>),
     StepBatch(Vec<Vec<u8>>),
     Inspect,
-    InspectRange { start: usize, end: usize },
+    InspectRange {
+        start: usize,
+        end: usize,
+    },
     AppliedCount,
-    CreateCheckpoint { compress: bool, file_backed: bool },
+    CreateCheckpoint {
+        compress: bool,
+        file_backed: bool,
+    },
     SuppressDirectVoter(Option<u64>),
     Tick,
     DirectTick,
@@ -120,6 +132,8 @@ struct Reply {
     read_quorum_us: Option<u128>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transfer_observed_us: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_probe_us: Option<u128>,
     packets: Vec<(u64, Vec<u8>)>,
     applied: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,7 +570,7 @@ fn peer_transport_child() {
             let direct_read = matches!(&request, Request::DirectReads(_));
             let transfer_target = match &request {
                 Request::TransferLeader { target, .. } => Some(*target),
-                Request::DriveTransfer(_) => Some(id),
+                Request::DriveTransfer { .. } => Some(id),
                 _ => None,
             };
             let direct = write
@@ -565,7 +579,7 @@ fn peer_transport_child() {
                     &request,
                     Request::DirectTick
                         | Request::TransferLeader { direct: true, .. }
-                        | Request::DriveTransfer(_)
+                        | Request::DriveTransfer { .. }
                 );
             if write && !peer.is_leader() {
                 send_frame(&mut stream, Some(WRITE_NOT_LEADER), &[]);
@@ -593,6 +607,7 @@ fn peer_transport_child() {
             let mut measured_allocations = None;
             let mut checkpoint_bytes = None;
             let mut reads = Vec::new();
+            let mut handoff_probe = None;
             match request {
                 Request::Campaign => peer.campaign().unwrap(),
                 Request::TransferLeader { target, .. } => peer.transfer_leadership(target).unwrap(),
@@ -626,7 +641,11 @@ fn peer_transport_child() {
                         peer.propose(bytes).unwrap();
                     }
                 }
-                Request::Step(bytes) | Request::DriveTransfer(bytes) => peer.step(&bytes).unwrap(),
+                Request::Step(bytes) => peer.step(&bytes).unwrap(),
+                Request::DriveTransfer { packet, probe } => {
+                    peer.step(&packet).unwrap();
+                    handoff_probe = probe;
+                }
                 Request::ProposeGroup(entries) | Request::DirectProposeGroup(entries) => {
                     let count = entries.len();
                     let positions = peer.propose_batch(entries).unwrap();
@@ -710,16 +729,29 @@ fn peer_transport_child() {
             let mut post_ready_us = 0;
             let mut read_quorum_us = None;
             let mut transfer_observed_us = None;
+            let mut transfer_probe_us = None;
+            let mut transfer_probe_started = None;
+            let has_handoff_probe = handoff_probe.is_some();
+            let expected_applied = applied_before + direct_count + usize::from(has_handoff_probe);
             let direct_traffic = direct.then(|| {
                 assert!(!write || binary, "direct writes require two binary replies");
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
                 let mut traffic = ReplicationTraffic::default();
-                let mut acknowledged = !write;
+                let mut acknowledged = !(write || has_handoff_probe);
                 loop {
                     if transfer_observed_us.is_none()
                         && transfer_target.is_some_and(|target| peer.leader_id() == Some(target))
                     {
                         transfer_observed_us = Some(ready_started.unwrap().elapsed().as_micros());
+                        if let Some(payload) = handoff_probe.take() {
+                            transfer_probe_started = Some(Instant::now());
+                            peer.propose(payload).unwrap();
+                            queue.extend(collect_ready(
+                                &mut peer,
+                                &mut applied,
+                                &mut snapshot_restores,
+                            ));
+                        }
                     }
                     if direct_read
                         && read_quorum_us.is_none()
@@ -732,8 +764,10 @@ fn peer_transport_child() {
                         read_quorum_us = Some(ready_started.unwrap().elapsed().as_micros());
                         send_frame(&mut stream, Some(CONFIRMED_READ), &[]);
                     }
-                    if !acknowledged && applied.len() == applied_before + direct_count {
+                    if !acknowledged && applied.len() == expected_applied {
                         post_ready_us = ready_finished.unwrap().elapsed().as_micros() as u64;
+                        transfer_probe_us =
+                            transfer_probe_started.map(|at| at.elapsed().as_micros());
                         send_frame(&mut stream, Some(COMMITTED_WRITE), &[]);
                         acknowledged = true;
                     }
@@ -790,7 +824,10 @@ fn peer_transport_child() {
                         }
                     }
                 }
-                assert!(acknowledged && (!write || applied.len() == applied_before + direct_count));
+                assert!(
+                    acknowledged
+                        && (!(write || has_handoff_probe) || applied.len() == expected_applied)
+                );
                 (traffic.packets, traffic.encoded_bytes)
             });
             if direct_read {
@@ -828,6 +865,7 @@ fn peer_transport_child() {
                     direct_traffic,
                     read_quorum_us,
                     transfer_observed_us,
+                    transfer_probe_us,
                     packets,
                     applied: if let Some(range) = inspect_range {
                         applied[range].to_vec()
@@ -992,6 +1030,7 @@ impl Voter {
                         direct_traffic: None,
                         read_quorum_us: None,
                         transfer_observed_us: None,
+                        transfer_probe_us: None,
                         packets: reply
                             .packets
                             .into_iter()
@@ -1038,6 +1077,23 @@ impl Voter {
             assert_eq!(ack, [CONFIRMED_READ]);
             let reply = receive(stream);
             (acknowledged, started.elapsed(), reply)
+        })
+    }
+
+    fn drive_transfer_with_probe(&self, packet: Vec<u8>, probe: Vec<u8>) -> (Duration, Reply) {
+        let started = Instant::now();
+        self.with_connection(|stream| {
+            send(
+                stream,
+                &Request::DriveTransfer {
+                    packet,
+                    probe: Some(probe),
+                },
+            );
+            let ack = receive_frame(stream).expect("target closed before committing the probe");
+            let acknowledged = started.elapsed();
+            assert_eq!(ack, [COMMITTED_WRITE]);
+            (acknowledged, receive(stream))
         })
     }
 
@@ -2509,6 +2565,8 @@ fn benchmark_read_width() -> usize {
 #[ignore = "run explicitly to measure five-voter planned leader transfers"]
 fn five_voter_leader_transfer_measurements() {
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
+    let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
+    assert!(!early_probe || target_drives);
     let root = tempfile::tempdir().unwrap();
     let start = || {
         (1..=5)
@@ -2547,6 +2605,8 @@ fn five_voter_leader_transfer_measurements() {
             voters[leader].request(Request::CloseDirectPeers);
         }
         let started = Instant::now();
+        let probe = vec![vec![42; 64]];
+        let mut early_ack = None;
         let mut handoff = voters[leader].request(Request::TransferLeader {
             target: (target + 1) as u64,
             direct: !target_drives,
@@ -2560,7 +2620,18 @@ fn five_voter_leader_transfer_measurements() {
             // The preceding writes caught the target up. Give it the handoff
             // message and let it drive the election on its own connections.
             voters[leader].connection.borrow_mut().take();
-            handoff = voters[target].request(Request::DriveTransfer(packet));
+            if early_probe {
+                let before_drive = started.elapsed();
+                let (acknowledged, reply) =
+                    voters[target].drive_transfer_with_probe(packet, probe[0].clone());
+                early_ack = Some(before_drive + acknowledged);
+                handoff = reply;
+            } else {
+                handoff = voters[target].request(Request::DriveTransfer {
+                    packet,
+                    probe: None,
+                });
+            }
         }
         let exchange = started.elapsed();
         assert!(handoff.packets.is_empty());
@@ -2570,19 +2641,32 @@ fn five_voter_leader_transfer_measurements() {
         if !target_drives {
             voters[leader].request(Request::CloseDirectPeers);
         }
-        let probe = vec![vec![42; 64]];
         for (index, voter) in voters.iter().enumerate() {
             if index != target {
                 voter.connection.borrow_mut().take();
             }
         }
         voters[target].with_connection(|_| ());
-        let turnover = started.elapsed() - exchange;
-        let (acknowledgment, _) = voters[target].direct_write(&probe, false);
+        let (total, turnover, write_us) = if let Some(acknowledged) = early_ack {
+            (
+                acknowledged,
+                Duration::ZERO,
+                handoff.transfer_probe_us.unwrap(),
+            )
+        } else {
+            let before_probe = started.elapsed();
+            let (acknowledgment, _) = voters[target].direct_write(&probe, false);
+            (
+                before_probe + acknowledgment.client_time,
+                before_probe - exchange,
+                acknowledgment.client_time.as_micros(),
+            )
+        };
         transfers.push((
+            total,
             exchange,
             turnover,
-            acknowledgment.client_time,
+            write_us,
             handoff.transfer_observed_us.unwrap(),
         ));
         voters[target].request(Request::CloseDirectPeers);
@@ -2609,19 +2693,19 @@ fn five_voter_leader_transfer_measurements() {
     for voter in start() {
         assert_application_history(&voter, &expected);
     }
-    transfers.sort_unstable_by_key(|(exchange, turnover, write, _)| *exchange + *turnover + *write);
-    let (exchange, turnover, write, observed) = transfers[(transfers.len() * 99).div_ceil(100) - 1];
+    transfers.sort_unstable_by_key(|(total, ..)| *total);
+    let (total, exchange, turnover, write_us, observed) =
+        transfers[(transfers.len() * 99).div_ceil(100) - 1];
     println!(
-        "transfers={} verified_writes={} transfer_p99_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives}",
+        "transfers={} verified_writes={} transfer_p99_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe}",
         transfers.len(),
         expected.len(),
-        (exchange + turnover + write).as_micros()
+        total.as_micros()
     );
     println!(
-        "transfer_tail_exchange_us={} target_observed_us={observed} connection_turnover_us={} first_write_ack_us={}",
+        "transfer_tail_exchange_us={} target_observed_us={observed} connection_turnover_us={} first_write_ack_us={write_us}",
         exchange.as_micros(),
         turnover.as_micros(),
-        write.as_micros()
     );
     println!("transfer_wal_growth_bytes={}", wal_after - wal_before);
     if measure_allocations {
