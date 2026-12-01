@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: baseline_raft_native_kvbench_adapter.sh --workload ID --node-count 3 --iterations N --batch-size N [--payload-size-bytes N] [--wal-dir PATH] [--snapshot-dir PATH] [--baseline_raft-root PATH]
+Usage: baseline_raft_native_kvbench_adapter.sh --workload ID --node-count 3|5 --iterations N --batch-size N [--payload-size-bytes N] [--wal-dir PATH] [--snapshot-dir PATH] [--baseline_raft-root PATH]
 
 Runs BaselineRaft's native example/kv kvserver+kvbench path for the workloads that
 the native example can honestly cover, then emits one RustRaft benchmark sample
@@ -147,7 +147,11 @@ if [[ "$workload" == "batched_writes" || "$workload" == "replication_batching" ]
 fi
 
 case "$workload" in
-  single_key_writes|batched_writes|replication_batching|read_index_reads|lease_reads)
+  single_key_writes|read_index_reads|lease_reads)
+    ;;
+  batched_writes|replication_batching)
+    unsupported_workload_sample "single-key RPC with one in-flight request cannot measure batching"
+    exit 0
     ;;
   wal_fsync|snapshot_install_catchup|snapshot_streaming|leader_transfer_under_load)
     unsupported_workload_sample "requires full BaselineRaft parity harness"
@@ -159,8 +163,8 @@ case "$workload" in
     ;;
 esac
 
-if [[ "$node_count" != "3" ]]; then
-  blocker="benchmark:baseline_raft_native_kvbench_requires_three_nodes:$node_count"
+if [[ "$node_count" != "3" && "$node_count" != "5" ]]; then
+  blocker="benchmark:baseline_raft_native_kvbench_unsupported_node_count:$node_count"
   echo "$blocker" >&2
   emit_sample false "$operation_count" 1000000000 1000000000 1.0 "" "" "native-kvbench-partial" "$blocker"
   exit 0
@@ -218,18 +222,48 @@ cleanup() {
 trap cleanup EXIT
 
 server_pids=""
-peers="1,127.0.0.1:19491,127.0.0.1:19492,2,127.0.0.1:19591,127.0.0.1:19592,3,127.0.0.1:19691,127.0.0.1:19692"
-addresses="1,127.0.0.1:19490,2,127.0.0.1:19590,3,127.0.0.1:19690"
+peers=""
+addresses=""
+voter_hosts=()
+if [[ -n "${BASELINE_RAFT_NATIVE_VOTER_HOSTS:-}" ]]; then
+  IFS=, read -r -a voter_hosts <<< "$BASELINE_RAFT_NATIVE_VOTER_HOSTS"
+  if [[ ${#voter_hosts[@]} -ne $node_count || "$BASELINE_RAFT_NATIVE_VOTER_HOSTS" == *, ]]; then
+    echo "BASELINE_RAFT_NATIVE_VOTER_HOSTS requires one host per voter" >&2
+    exit 2
+  fi
+  for host in "${voter_hosts[@]}"; do
+    if [[ ! "$host" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+      echo "invalid baseline voter host: $host" >&2
+      exit 2
+    fi
+  done
+fi
 
-for id in 1 2 3; do
+for ((id = 1; id <= node_count; id++)); do
   base_port=$((19390 + id * 100))
+  host="${voter_hosts[id-1]:-127.0.0.1}"
+  peers="${peers:+$peers,}$id,$host:$((base_port + 1)),$host:$((base_port + 2))"
+  addresses="${addresses:+$addresses,}$id,$host:$base_port"
+done
+
+for ((id = 1; id <= node_count; id++)); do
+  base_port=$((19390 + id * 100))
+  host="${voter_hosts[id-1]:-127.0.0.1}"
   node_dir="$work_dir/node-$id"
   mkdir -p "$node_dir"
-  RAFT_EXAMPLE_BOOT=1 "$kvserver" \
+  command=("$kvserver")
+  if [[ -n "${BASELINE_RAFT_NATIVE_VOTER_LAUNCHER:-}" ]]; then
+    command=("$BASELINE_RAFT_NATIVE_VOTER_LAUNCHER" "$id" "$kvserver")
+  fi
+  boot=(env RAFT_EXAMPLE_BOOT=1)
+  if [[ "${BASELINE_RAFT_NATIVE_REOPEN:-0}" == 1 ]]; then
+    boot=(env -u RAFT_EXAMPLE_BOOT)
+  fi
+  "${boot[@]}" MATRIXRAFT_BENCH_BASELINE_VOTER=1 "${command[@]}" \
     -id="$id" \
-    -kv_addr="127.0.0.1:$base_port" \
-    -raft_addr="127.0.0.1:$((base_port + 1))" \
-    -snapshot_addr="127.0.0.1:$((base_port + 2))" \
+    -kv_addr="$host:$base_port" \
+    -raft_addr="$host:$((base_port + 1))" \
+    -snapshot_addr="$host:$((base_port + 2))" \
     -peers="$peers" \
     -wal_dir="$node_dir/wal" \
     -fsm_dir="$node_dir/fsm" \
@@ -258,7 +292,36 @@ case "$workload" in
     ;;
 esac
 
+scan_wal_segments() {
+  if [[ -n "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" ]]; then
+    "$BASELINE_RAFT_NATIVE_WAL_SCANNER" "$1" "$work_dir" "$node_count"
+    return
+  fi
+  python3 - "$work_dir" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+segments = {
+    str(path.relative_to(root)): path.stat().st_size
+    for path in root.glob("node-*/wal/**/*.seg")
+    if path.is_file()
+}
+print(json.dumps(segments))
+PY
+}
+
+wal_before="$(scan_wal_segments before)" || wal_before=""
+allocation_sample=""
+allocation_started=false
+if [[ -n "${MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS:-}" && -n "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" ]]; then
+  if "$BASELINE_RAFT_NATIVE_WAL_SCANNER" alloc-start "$work_dir" "$node_count" >/dev/null; then
+    allocation_started=true
+  fi
+fi
 bench_log="$work_dir/kvbench.log"
+bench_status=0
 "$kvbench" \
   -begin_threads=1 \
   -threads=1 \
@@ -274,54 +337,115 @@ bench_log="$work_dir/kvbench.log"
   -operation="$operation_count" \
   -read_write_ratio="$read_write_ratio" \
   -record_length="$payload_size_bytes" \
-  -report_intervals=1 \
-  >"$bench_log" 2>&1 || true
+  -report_intervals="${BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS:-1}" \
+  >"$bench_log" 2>&1 || bench_status=$?
 
-python3 - "$bench_log" "$operation_count" "$kvbench" "$revision" "$build_profile" "$workload" "$node_count" <<'PY'
+if [[ "$allocation_started" == true ]]; then
+  allocation_sample="$("$BASELINE_RAFT_NATIVE_WAL_SCANNER" alloc-stop "$work_dir" "$node_count")" || allocation_sample=""
+fi
+wal_after="$(scan_wal_segments after)" || wal_after=""
+python3 - "$bench_log" "$operation_count" "$kvbench" "$revision" "$build_profile" "$workload" "$node_count" "$payload_size_bytes" "$wal_before" "$wal_after" "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" "${MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS:-}" "$allocation_sample" "$bench_status" <<'PY'
 import json
 import re
 import sys
 
-log_path, operation_count, binary_path, revision, profile, workload, node_count = sys.argv[1:]
+(
+    log_path, operation_count, binary_path, revision, profile, workload,
+    node_count, payload_size, wal_before_json, wal_after_json, wal_scanner,
+    remote_allocations, allocation_json, bench_status,
+) = sys.argv[1:]
 text = open(log_path, "r", encoding="utf-8", errors="replace").read()
 pattern = re.compile(
-    r"(?:READ|WRITE)\s+Takes\(s\):\s*([0-9.]+),\s*Count:\s*(\d+),\s*OPS:\s*([0-9.]+),\s*Avg\(us\):\s*(\d+),\s*P95\(us\):\s*(\d+),\s*P99\(us\):\s*(\d+)"
+    r"(READ|WRITE)\s+Takes\(s\):\s*([0-9.]+),\s*Count:\s*(\d+),"
+    r"\s*OPS:\s*[0-9.]+,\s*Avg\(us\):\s*\d+,"
+    r"(?:\s*P50\(us\):\s*(\d+),)?"
+    r"\s*P95\(us\):\s*\d+,\s*P99\(us\):\s*(\d+)"
 )
-matches = pattern.findall(text)
+method = "READ" if workload in {"read_index_reads", "lease_reads"} else "WRITE"
+matches = [entry for entry in pattern.findall(text) if entry[0] == method]
+completed = sum(int(entry[2]) for entry in matches)
+elapsed = sum(float(entry[1]) for entry in matches)
+blockers = []
+if int(bench_status) != 0:
+    blockers.append(f"benchmark:baseline_raft_native_kvbench_exit_status:{bench_status}")
 if not matches:
-    blocker = f"benchmark:baseline_raft_native_kvbench_parse_failed:{log_path}"
-    print(blocker, file=sys.stderr)
-    sample = {
-        "workload": workload,
-        "engine": "baseline_raft",
-        "engine_source": "real_baseline_raft",
-        "binary_path": binary_path,
-        "git_revision": revision or None,
-        "build_profile": profile,
-        "node_count": int(node_count),
-        "operation_count": int(operation_count),
-        "p50_latency_micros": 1000000000,
-        "p99_latency_micros": 1000000000,
-        "throughput_ops_per_sec": 1.0,
-        "correctness_passed": False,
-        "blockers": [blocker],
-    }
-else:
-    elapsed, count, ops, avg, p95, p99 = matches[-1]
-    sample = {
-        "workload": workload,
-        "engine": "baseline_raft",
-        "engine_source": "real_baseline_raft",
-        "binary_path": binary_path,
-        "git_revision": revision or None,
-        "build_profile": profile,
-        "node_count": int(node_count),
-        "operation_count": int(operation_count),
-        "p50_latency_micros": int(avg),
-        "p99_latency_micros": int(p99),
-        "throughput_ops_per_sec": float(ops),
-        "correctness_passed": int(count) > 0,
-        "blockers": [] if int(count) > 0 else ["benchmark:baseline_raft_native_kvbench_zero_operations"],
-    }
+    blockers.append("benchmark:baseline_raft_native_kvbench_no_matching_report")
+if completed != int(operation_count):
+    blockers.append("benchmark:baseline_raft_native_kvbench_operation_count_mismatch")
+if len(matches) > 1:
+    blockers.append("benchmark:baseline_raft_native_kvbench_multiple_latency_windows")
+median = int(matches[0][3] or 0) if len(matches) == 1 else 0
+tail = int(matches[0][4]) if len(matches) == 1 else 0
+if len(matches) == 1 and (median <= 0 or tail < median):
+    blockers.append("benchmark:baseline_raft_native_kvbench_percentiles_unavailable")
+if elapsed <= 0:
+    blockers.append("benchmark:baseline_raft_native_kvbench_elapsed_unavailable")
+def load_segments(raw):
+    try:
+        segments = json.loads(raw)
+    except ValueError:
+        return {}
+    if not isinstance(segments, dict) or any(
+        type(size) is not int or size < 0 for size in segments.values()
+    ):
+        return {}
+    return segments
+
+wal_before = load_segments(wal_before_json)
+wal_after = load_segments(wal_after_json)
+wal_growth = None
+if wal_before and all(wal_after.get(path, -1) >= size for path, size in wal_before.items()):
+    wal_growth = sum(wal_after.values()) - sum(wal_before.values())
+voters = {f"node-{index}" for index in range(1, int(node_count) + 1)}
+if wal_scanner:
+    if wal_growth is None or any(
+        {path.partition("/")[0] for path in segments} != voters
+        for segments in (wal_before, wal_after)
+    ):
+        wal_growth = None
+        blockers.append("benchmark:baseline_raft_native_remote_wal_sample_unavailable")
+allocation_totals = {}
+if remote_allocations:
+    try:
+        rows = json.loads(allocation_json)
+        fields = ("calls", "requested_bytes")
+        if set(rows) != voters or any(
+            type(row[field]) is not int or row[field] < 0
+            for row in rows.values()
+            for field in fields
+        ):
+            raise ValueError("incomplete allocation sample")
+        allocation_totals = {
+            f"process_allocation_{field}": sum(row[field] for row in rows.values())
+            for field in fields
+        }
+        if not all(allocation_totals.values()):
+            raise ValueError("empty allocation sample")
+    except (ValueError, AttributeError, KeyError, TypeError):
+        allocation_totals = {}
+        blockers.append("benchmark:baseline_raft_native_remote_allocation_sample_unavailable")
+completed_payload_bytes = completed * int(payload_size)
+sample = {
+    **allocation_totals,
+    "workload": workload,
+    "engine": "baseline_raft",
+    "engine_source": "real_baseline_raft",
+    "binary_path": binary_path,
+    "git_revision": revision or None,
+    "build_profile": profile,
+    "node_count": int(node_count),
+    "operation_count": completed,
+    "p50_latency_micros": median,
+    "p99_latency_micros": tail,
+    "throughput_ops_per_sec": completed / elapsed if elapsed > 0 else 0,
+    "wal_segment_growth_bytes": wal_growth,
+    "wal_segment_bytes_per_completed_payload_byte": (
+        wal_growth / completed_payload_bytes
+        if method == "WRITE" and wal_growth is not None and completed_payload_bytes > 0
+        else None
+    ),
+    "correctness_passed": not blockers,
+    "blockers": blockers,
+}
 print(json.dumps(sample, indent=2))
 PY

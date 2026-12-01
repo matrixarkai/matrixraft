@@ -33,16 +33,27 @@ impl PeerProposalOptions {
 
 impl DurablePeer {
     pub(super) fn sync_application_commands(&mut self, entries: &[Entry]) -> Result<(), RaftError> {
+        if let Some(commit) = self.application_command_commit(entries)? {
+            self.journal.sync_append()?;
+            self.command_commit_synced = commit;
+        }
+        Ok(())
+    }
+
+    pub(super) fn application_command_commit(
+        &self,
+        entries: &[Entry],
+    ) -> Result<Option<u64>, RaftError> {
         let Some(index) = entries
             .iter()
             .rev()
             .find(|entry| is_command(entry))
             .map(|entry| entry.index)
         else {
-            return Ok(());
+            return Ok(None);
         };
         if index <= self.command_commit_synced {
-            return Ok(());
+            return Ok(None);
         }
         // Storage installs a hard state only after its journal record is written.
         // Commit-only records may still be unsynced; sync before application escapes.
@@ -57,10 +68,7 @@ impl DurablePeer {
                 "command application exceeds journaled commitment",
             ));
         }
-        self.journal.file.sync_all().map_err(storage_error)?;
-        self.journal.barriers = self.journal.barriers.saturating_add(1);
-        self.command_commit_synced = commit;
-        Ok(())
+        Ok(Some(commit))
     }
 }
 

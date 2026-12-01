@@ -483,14 +483,14 @@ pub struct TcpRaftTransport {
     /// that is the whole point of a resolver. A send reads the address and
     /// releases the lock before it connects, so a slow connect never blocks a
     /// peer being moved.
-    peers: Arc<Mutex<BTreeMap<NodeId, String>>>,
+    peers: Arc<Mutex<BTreeMap<NodeId, Arc<str>>>>,
     /// Connections kept open per peer, so an RPC does not pay a TCP handshake.
     ///
     /// Shared across clones on purpose: a cloned transport talks to the same
     /// peers, and a per-clone pool would only multiply idle sockets. The reader
     /// is pooled rather than the raw stream so that anything a read buffered
     /// stays with its connection instead of being dropped.
-    idle: Arc<Mutex<BTreeMap<NodeId, Vec<BufReader<TcpStream>>>>>,
+    idle: Arc<Mutex<BTreeMap<NodeId, Vec<TcpRaftConnection>>>>,
     /// Stamped on every request this transport sends. [`ANY_CLUSTER_ID`]
     /// unless the host asked for one, which is why `Default` is still right.
     cluster_id: u64,
@@ -540,12 +540,22 @@ impl std::fmt::Debug for TcpRaftTransport {
 /// host can raise or lower.
 pub const DEFAULT_CONNECTIONS_PER_PEER: usize = 4;
 
+const MAX_RETAINED_RPC_BUFFER_BYTES: usize = 64 * 1024;
+
+struct TcpRaftConnection {
+    reader: BufReader<TcpStream>,
+    response: Vec<u8>,
+}
+
 impl TcpRaftTransport {
-    fn take_idle(&self, target: NodeId) -> Option<BufReader<TcpStream>> {
+    fn take_idle(&self, target: NodeId) -> Option<TcpRaftConnection> {
         self.idle.lock().ok()?.get_mut(&target)?.pop()
     }
 
-    fn store_idle(&self, target: NodeId, connection: BufReader<TcpStream>) {
+    fn store_idle(&self, target: NodeId, mut connection: TcpRaftConnection) {
+        if connection.response.capacity() > MAX_RETAINED_RPC_BUFFER_BYTES {
+            connection.response = Vec::new();
+        }
         if let Ok(mut idle) = self.idle.lock() {
             let pooled = idle.entry(target).or_default();
             if pooled.len() < self.connections_per_peer {
@@ -573,23 +583,23 @@ impl TcpRaftTransport {
 
     fn exchange(
         &self,
-        mut connection: BufReader<TcpStream>,
+        mut connection: TcpRaftConnection,
         encoded: &[u8],
-    ) -> Result<(Vec<u8>, BufReader<TcpStream>), RaftError> {
-        self.apply_timeout(connection.get_ref());
+    ) -> Result<TcpRaftConnection, RaftError> {
+        self.apply_timeout(connection.reader.get_ref());
         connection
+            .reader
             .get_mut()
             .write_all(encoded)
             .map_err(|err| RaftError::Transport(format!("failed to write raft RPC: {err}")))?;
-        let response = read_rpc_message(&mut connection)?.ok_or_else(|| {
-            RaftError::Transport("raft RPC connection closed before a response".to_string())
-        })?;
-        if response.is_empty() {
+        if !read_rpc_message(&mut connection.reader, &mut connection.response)?
+            || connection.response.is_empty()
+        {
             return Err(RaftError::Transport(
                 "raft RPC connection closed before a response".to_string(),
             ));
         }
-        Ok((response, connection))
+        Ok(connection)
     }
 
     /// A transport with no timeout: a send to a peer that accepts and never
@@ -609,7 +619,9 @@ impl TcpRaftTransport {
     /// it is the receiver that decides.
     pub fn new_in_cluster(peers: BTreeMap<NodeId, String>, cluster_id: u64) -> Self {
         Self {
-            peers: Arc::new(Mutex::new(peers)),
+            peers: Arc::new(Mutex::new(
+                peers.into_iter().map(|(id, addr)| (id, addr.into())).collect(),
+            )),
             idle: Arc::default(),
             cluster_id,
             network_epoch: Arc::new(AtomicU64::new(DEFAULT_NETWORK_EPOCH)),
@@ -740,17 +752,17 @@ impl TcpRaftTransport {
     /// this, and throwing away a warm pool on every poll would undo the pooling
     /// it exists for.
     pub fn set_peer_addr(&self, node_id: NodeId, addr: impl Into<String>) -> Option<String> {
-        let addr = addr.into();
+        let addr: Arc<str> = addr.into().into();
         let previous = match self.peers.lock() {
             Ok(mut peers) => peers.insert(node_id, addr.clone()),
             Err(_) => return None,
         };
-        if previous.as_deref() != Some(addr.as_str()) {
+        if previous.as_deref() != Some(addr.as_ref()) {
             if let Ok(mut idle) = self.idle.lock() {
                 idle.remove(&node_id);
             }
         }
-        previous
+        previous.map(|address| address.to_string())
     }
 
     /// Asks the resolver where a peer is now, and applies the answer.
@@ -771,7 +783,7 @@ impl TcpRaftTransport {
             )
         })?;
         let resolved = resolver.resolve_raft_addr(self.local_node_id, node_id)?;
-        if self.peer_addr(node_id).as_deref() == Some(resolved.as_str()) {
+        if self.shared_peer_addr(node_id).as_deref() == Some(resolved.as_str()) {
             return Ok(None);
         }
         self.re_resolved.fetch_add(1, Ordering::Relaxed);
@@ -806,6 +818,10 @@ impl TcpRaftTransport {
     /// under a resolver -- handing out a borrow into it would be lending out
     /// the answer to a question whose answer moves.
     pub fn peer_addr(&self, node_id: NodeId) -> Option<String> {
+        self.shared_peer_addr(node_id).map(|address| address.to_string())
+    }
+
+    fn shared_peer_addr(&self, node_id: NodeId) -> Option<Arc<str>> {
         self.peers.lock().ok()?.get(&node_id).cloned()
     }
 
@@ -832,7 +848,7 @@ impl TcpRaftTransport {
     ) -> Result<TcpRaftTransportResponse, RaftError> {
         // Read and release. Holding the peers lock across a connect would
         // make a slow or blackholed address block the very call that fixes it.
-        let addr = self.peer_addr(target).ok_or_else(|| {
+        let addr = self.shared_peer_addr(target).ok_or_else(|| {
             RaftError::Transport(format!("raft transport target {target} has no address"))
         })?;
         // Only a health check carries one, and only if the host asked. The
@@ -852,7 +868,7 @@ impl TcpRaftTransport {
         // no delimiter to append -- and it is still a single write, for the
         // reason the newline was: splitting a message across two writes puts a
         // round trip between it and the peer being able to see it.
-        let encoded = crate::matrixraft_encode_rpc_envelope(&envelope)?;
+        let encoded = crate::rpc_binary::encode_owned_rpc_envelope(envelope)?;
 
         // A pooled connection can have been closed by the peer while it sat
         // idle, and there is no way to learn that but to use it. So a failure
@@ -862,13 +878,14 @@ impl TcpRaftTransport {
         // these are the RPCs Raft already re-sends: an AppendEntries or a Vote
         // at the same term from the same sender lands the same way twice.
         if let Some(connection) = self.take_idle(target) {
-            if let Ok((response, connection)) = self.exchange(connection, &encoded) {
+            if let Ok(connection) = self.exchange(connection, &encoded) {
+                let response = decode_rpc_response(&connection.response);
                 self.store_idle(target, connection);
-                return decode_rpc_response(&response);
+                return response;
             }
         }
 
-        let stream = match TcpStream::connect(&addr) {
+        let stream = match TcpStream::connect(addr.as_ref()) {
             Ok(stream) => stream,
             Err(err) => {
                 // The peer may have moved rather than died. Re-ask, and retry
@@ -877,11 +894,11 @@ impl TcpRaftTransport {
                 // the peer is down, and connecting to it again would just pay
                 // the timeout twice.
                 let moved = match self.refresh_peer_addr(target) {
-                    Ok(Some(_)) => self.peer_addr(target),
+                    Ok(Some(_)) => self.shared_peer_addr(target),
                     _ => None,
                 };
                 match moved {
-                    Some(moved) => TcpStream::connect(&moved).map_err(|retry| {
+                    Some(moved) => TcpStream::connect(moved.as_ref()).map_err(|retry| {
                         RaftError::Transport(format!(
                             "failed to connect to {addr}, and to {moved} after re-resolving: \
                              {retry}"
@@ -900,9 +917,16 @@ impl TcpRaftTransport {
         // sender's buffer waiting for an ACK the peer will not send until it
         // has the whole message -- the classic write/write/read stall.
         let _ = stream.set_nodelay(true);
-        let (response, connection) = self.exchange(BufReader::new(stream), &encoded)?;
+        let connection = self.exchange(
+            TcpRaftConnection {
+                reader: BufReader::new(stream),
+                response: Vec::new(),
+            },
+            &encoded,
+        )?;
+        let response = decode_rpc_response(&connection.response);
         self.store_idle(target, connection);
-        decode_rpc_response(&response)
+        response
     }
 
     pub fn send_batch_rpc(
@@ -1249,16 +1273,20 @@ where
     T: Transport + ?Sized,
 {
     let mut reader = BufReader::new(stream);
+    let mut message = Vec::new();
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return Ok(());
         }
         // Either shape: a framed protobuf request, or a JSON line from a peer
-        // that predates the frame. `None` is the peer closing, which is the
+        // that predates the frame. A false return means the peer closed, the
         // ordinary way a kept-alive connection ends rather than a failure.
-        let Some(message) = read_rpc_message(&mut reader)? else {
+        if message.capacity() > MAX_RETAINED_RPC_BUFFER_BYTES {
+            message = Vec::new();
+        }
+        if !read_rpc_message(&mut reader, &mut message)? {
             return Ok(());
-        };
+        }
         if message.is_empty() || message.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
@@ -1347,7 +1375,7 @@ where
 /// it would read as the peer being down.
 /// One RPC message, in whichever shape the peer sent it.
 ///
-/// `None` is the peer closing, which is the ordinary way a kept-alive
+/// A false return means the peer closed, the ordinary way a kept-alive
 /// connection ends rather than a failure.
 ///
 /// A framed RPC opens with the first byte of its magic and a JSON object opens
@@ -1356,42 +1384,45 @@ where
 /// caller as it always was. That one byte is the whole of the compatibility
 /// mechanism: a receiver takes either shape, which is what lets a cluster
 /// upgrade receivers before senders.
-fn read_rpc_message(reader: &mut BufReader<TcpStream>) -> Result<Option<Vec<u8>>, RaftError> {
+fn read_rpc_message(
+    reader: &mut BufReader<TcpStream>,
+    out: &mut Vec<u8>,
+) -> Result<bool, RaftError> {
+    out.clear();
     let first = {
         let buffered = reader
             .fill_buf()
             .map_err(|err| RaftError::Transport(format!("failed to read raft RPC: {err}")))?;
         match buffered.first() {
-            None => return Ok(None),
+            None => return Ok(false),
             Some(byte) => *byte,
         }
     };
     if first != crate::rpc_binary::RPC_MAGIC[0] {
-        let mut line = String::new();
         reader
-            .read_line(&mut line)
+            .read_until(b'\n', out)
             .map_err(|err| RaftError::Transport(format!("failed to read raft RPC: {err}")))?;
-        return Ok(Some(line.into_bytes()));
+        std::str::from_utf8(out)
+            .map_err(|err| RaftError::Transport(format!("failed to read raft RPC: {err}")))?;
+        return Ok(true);
     }
     // A frame carries its own length, so the head comes first and the body is
     // read to exactly the size it declares -- there is no delimiter to look
     // for, which is the reason the encoding and the framing had to change
     // together: a protobuf message can contain a newline.
     let mut head = [0u8; crate::rpc_binary::RPC_HEAD_BYTES];
-    std::io::Read::read_exact(reader, &mut head).map_err(|err| {
-        RaftError::Transport(format!("failed to read a framed raft RPC: {err}"))
-    })?;
+    std::io::Read::read_exact(reader, &mut head)
+        .map_err(|err| RaftError::Transport(format!("failed to read a framed raft RPC: {err}")))?;
     let total = crate::rpc_binary::framed_rpc_len(&head).ok_or_else(|| {
         RaftError::Transport(
             "a raft RPC opened with the frame magic and did not carry a frame".to_string(),
         )
     })?;
-    let mut out = vec![0u8; total];
+    out.resize(total, 0);
     out[..head.len()].copy_from_slice(&head);
-    std::io::Read::read_exact(reader, &mut out[head.len()..]).map_err(|err| {
-        RaftError::Transport(format!("failed to read a framed raft RPC: {err}"))
-    })?;
-    Ok(Some(out))
+    std::io::Read::read_exact(reader, &mut out[head.len()..])
+        .map_err(|err| RaftError::Transport(format!("failed to read a framed raft RPC: {err}")))?;
+    Ok(true)
 }
 
 /// The response a peer sent, in whichever shape it sent it.

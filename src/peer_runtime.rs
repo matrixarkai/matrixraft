@@ -17,12 +17,21 @@ use raft_core::{
     Config, RawNode, ReadOnlyOption, StateRole, Storage,
 };
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{File, OpenOptions},
+    future::{poll_fn, Future},
     io::{IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
 };
+
+#[cfg(target_os = "linux")]
+#[path = "peer_shared_durability.rs"]
+mod shared_durability;
+#[cfg(target_os = "linux")]
+pub use shared_durability::SharedWalDurability;
 
 #[path = "peer_append_reorder.rs"]
 mod append_reorder;
@@ -89,6 +98,7 @@ const SNAPSHOT_ENCODED_LIMIT: usize = MAX_CHECKPOINT_BYTES + 64 * 1024;
 const SNAPSHOT_FRAGMENT_BYTES: usize = 1024 * 1024;
 const WAL_LIMIT: u64 = 512 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"MRPW";
+const COMMIT_WATERMARK_MAGIC: &[u8; 8] = b"MRPC0001";
 /// Frame magic of a journal laid out for zero-filled preallocation. Its frames end in one
 /// `FRAME_END` byte after the payload, which is what lets recovery tell a write that was cut short
 /// from a record that was damaged after it was acknowledged. A reader that does not know this magic
@@ -167,6 +177,9 @@ pub struct PeerTuning {
     /// setting is read as before and keeps its layout until a checkpoint replaces it. None, the
     /// default, writes the original layout.
     pub wal_zero_fill_bytes: Option<u64>,
+    /// Store commit-only advances in compact frames in ordinary WALs.
+    /// Readers must support compact watermarks before this is enabled.
+    pub compact_commit_watermarks: bool,
     /// Optional bounded waiting window for out-of-order follower appends.
     /// None retains immediate core processing and rejection of missing prefixes.
     pub append_reorder: Option<AppendReorderTuning>,
@@ -209,6 +222,7 @@ impl Default for PeerTuning {
             checkpoint_after_bytes: None,
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
+            compact_commit_watermarks: false,
             append_reorder: None,
             max_inflight_apply_tasks: None,
             startup_election_delay: None,
@@ -882,6 +896,40 @@ fn digest_extend(state: u64, bytes: &[u8]) -> u64 {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
 }
+fn watermark_checksum(prefix: &[u8], group: u64, node: u64, offset: u64) -> u64 {
+    let checksum = digest(prefix);
+    let checksum = digest_extend(checksum, &group.to_be_bytes());
+    let checksum = digest_extend(checksum, &node.to_be_bytes());
+    digest_extend(checksum, &offset.to_be_bytes())
+}
+
+fn encode_commit_watermark(commit: u64, group: u64, node: u64, offset: u64) -> [u8; 24] {
+    let mut frame = [0; 24];
+    frame[..8].copy_from_slice(COMMIT_WATERMARK_MAGIC);
+    frame[8..16].copy_from_slice(&commit.to_be_bytes());
+    let checksum = watermark_checksum(&frame[..16], group, node, offset);
+    frame[16..].copy_from_slice(&checksum.to_be_bytes());
+    frame
+}
+
+fn decode_commit_watermark(
+    frame: &[u8; 24],
+    group: u64,
+    node: u64,
+    offset: u64,
+) -> Result<u64, RaftError> {
+    let commit = u64::from_be_bytes(frame[8..16].try_into().unwrap());
+    let checksum = u64::from_be_bytes(frame[16..].try_into().unwrap());
+    if offset == 0
+        || commit == 0
+        || &frame[..8] != COMMIT_WATERMARK_MAGIC
+        || checksum != watermark_checksum(&frame[..16], group, node, offset)
+    {
+        return Err(storage_error("invalid peer WAL commit watermark"));
+    }
+    Ok(commit)
+}
+
 fn write_all_vectored(file: &mut impl Write, buffers: &mut [IoSlice<'_>]) -> std::io::Result<()> {
     let mut remaining = buffers;
     while !remaining.is_empty() {
@@ -1580,6 +1628,10 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     }
 }
 struct Journal {
+    ready_record_buffer: Vec<u8>,
+    ready_batch: WalBatch,
+    #[cfg(target_os = "linux")]
+    shared_durability: Option<Arc<SharedWalDurability>>,
     witness_identity: Option<Arc<witness_identity::Identity>>,
     /// Durability barriers this journal has issued, and records it has written.
     ///
@@ -1613,7 +1665,39 @@ struct Journal {
     /// How far the file has been filled with zeros or written, in a zero-tail journal.
     physical: u64,
 }
+
+struct StagedReadyAppend {
+    record: WalBatch,
+    durable_commit: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum ReadyBarrier<'a> {
+    Deferred {
+        #[cfg(target_os = "linux")]
+        coordinator: &'a SharedWalDurability,
+        signal: &'a Cell<Option<ReadyBarrierResume>>,
+    },
+    #[cfg(target_os = "linux")]
+    Single(&'a SharedWalDurability),
+}
+
+enum ReadyBarrierResume {
+    GroupSynced(Result<(), RaftError>),
+    SyncFile,
+}
+
 impl Journal {
+    fn sync_append(&mut self) -> Result<(), RaftError> {
+        self.barriers = self.barriers.saturating_add(1);
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &self.shared_durability {
+            return shared.sync(&self.file);
+        }
+        self.file.sync_all().map_err(storage_error)
+    }
+
     fn open(
         options: &PeerOptions,
         store: &PeerStorage,
@@ -1684,13 +1768,32 @@ impl Journal {
                 file.read_exact(&mut tail).map_err(storage_error)?;
                 let prefix = tail.len().min(4);
                 let zeros = chain && tail.iter().all(|byte| *byte == 0);
-                if !zeros && tail[..prefix] != expected_magic[..prefix] {
+                let compact_prefix = tail.len().min(COMMIT_WATERMARK_MAGIC.len());
+                let compact =
+                    !chain && tail[..compact_prefix] == COMMIT_WATERMARK_MAGIC[..compact_prefix];
+                if !zeros && !compact && tail[..prefix] != expected_magic[..prefix] {
                     return Err(storage_error("damaged peer WAL tail"));
                 }
                 break;
             }
             let mut header = [0; 24];
             file.read_exact(&mut header).map_err(storage_error)?;
+            if !chain && header[..4] == COMMIT_WATERMARK_MAGIC[..4] {
+                assembly.finish()?;
+                let commit =
+                    decode_commit_watermark(&header, options.group_id, options.node_id, offset)?;
+                let mut hard_state = store.initial_state().map_err(storage_error)?.hard_state;
+                if commit <= hard_state.commit
+                    || commit > store.last_index().map_err(storage_error)?
+                {
+                    return Err(storage_error("peer WAL commit watermark out of bounds"));
+                }
+                hard_state.commit = commit;
+                store.wl().set_hardstate(hard_state);
+                offset += header.len() as u64;
+                store.refresh_cache(options, offset, false)?;
+                continue;
+            }
             if chain && header == [0u8; 24] {
                 // The end of the log. Zeros are all that may follow it: a nonzero byte further on
                 // is a record the log cannot reach, which is damage, not an unwritten tail.
@@ -1840,6 +1943,10 @@ impl Journal {
         .and_then(|f| f.sync_all())
         .map_err(storage_error)?;
         let mut journal = Self {
+            ready_record_buffer: Vec::new(),
+            ready_batch: WalBatch::default(),
+            #[cfg(target_os = "linux")]
+            shared_durability: None,
             witness_identity: store.witness_identity.clone(),
             permitted: store.permitted.clone(),
             file,
@@ -1892,6 +1999,10 @@ impl Journal {
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         let mut replacement = Journal {
+            ready_record_buffer: Vec::new(),
+            ready_batch: WalBatch::default(),
+            #[cfg(target_os = "linux")]
+            shared_durability: self.shared_durability.clone(),
             witness_identity: self.witness_identity.clone(),
             permitted: self.permitted.clone(),
             file,
@@ -1907,6 +2018,10 @@ impl Journal {
             zero_chunk: self.zero_chunk,
             physical: 0,
         };
+        #[cfg(target_os = "linux")]
+        if let Some(shared) = &replacement.shared_durability {
+            shared.check_file(&replacement.file)?;
+        }
         let mut record_buffer = Vec::new();
         let mut floor_state = hs.clone();
         floor_state.commit = snapshot.get_metadata().index;
@@ -2019,9 +2134,10 @@ impl Journal {
     }
     // A Ready can accumulate many independently bounded append packets. Its
     // entries need not fit one WAL record. Persist the new term/vote first,
-    // entries in order, and the commit watermark last, then sync once before
-    // the runtime exposes any acknowledgment. Every complete prefix reopens.
-    fn append_decoded_ready(
+    // entries in order, and the commit watermark last. The caller must sync
+    // before installing this Ready or exposing any acknowledgment.
+    // Every complete prefix reopens.
+    fn stage_decoded_ready(
         &mut self,
         record: &mut WalBatch,
         entries: &[Entry],
@@ -2029,7 +2145,7 @@ impl Journal {
     ) -> Result<(), RaftError> {
         record.durable_commands = entries.iter().any(commands::is_command);
         if entries.is_empty() {
-            return self.append(record);
+            return self.write_record(record);
         }
         if !record.entries.is_empty()
             || record.version != 1
@@ -2049,9 +2165,13 @@ impl Journal {
             return Err(storage_error("peer WAL record exceeds size bound"));
         };
         if complete_size <= LIMIT {
-            self.write_decoded_entry_record_into(record, entries, &mut Vec::new())?;
-            self.barriers = self.barriers.saturating_add(1);
-            return self.file.sync_all().map_err(storage_error);
+            let mut buffer = std::mem::take(&mut self.ready_record_buffer);
+            let result = self.write_decoded_entry_record_into(record, entries, &mut buffer);
+            // A large Ready should not pin its metadata capacity on every peer.
+            if buffer.capacity() <= 64 * 1024 {
+                self.ready_record_buffer = buffer;
+            }
+            return result;
         }
 
         let envelope = WalBatch {
@@ -2122,8 +2242,7 @@ impl Journal {
         if !final_state.hard_state.is_empty() {
             self.write_record(&final_state)?;
         }
-        self.barriers = self.barriers.saturating_add(1);
-        self.file.sync_all().map_err(storage_error)
+        Ok(())
     }
     #[cfg(test)]
     fn append_ready(
@@ -2222,8 +2341,7 @@ impl Journal {
         if !final_state.hard_state.is_empty() {
             self.write_record(&final_state)?;
         }
-        self.barriers = self.barriers.saturating_add(1);
-        self.file.sync_all().map_err(storage_error)
+        self.sync_append()
     }
     fn magic(&self) -> &'static [u8; 4] {
         if self.chain {
@@ -2297,8 +2415,7 @@ impl Journal {
     }
     fn append(&mut self, batch: &WalBatch) -> Result<(), RaftError> {
         self.write_record(batch)?;
-        self.barriers = self.barriers.saturating_add(1);
-        self.file.sync_all().map_err(storage_error)
+        self.sync_append()
     }
     /// Writes a record and leaves it for the next barrier to make durable.
     ///
@@ -2310,7 +2427,29 @@ impl Journal {
     ///
     /// A term or a vote must not come through here. Losing one of those can let a peer vote twice.
     fn append_unsynced(&mut self, batch: &WalBatch) -> Result<(), RaftError> {
-        self.write_record(batch)
+        let mut buffer = std::mem::take(&mut self.ready_record_buffer);
+        let result = self.write_record_into(batch, &mut buffer);
+        self.ready_record_buffer = buffer;
+        result
+    }
+    fn append_compact_watermark(
+        &mut self,
+        commit: u64,
+        group: u64,
+        node: u64,
+    ) -> Result<(), RaftError> {
+        let frame = encode_commit_watermark(commit, group, node, self.length);
+        let size = frame.len() as u64;
+        if self.length.saturating_add(size) > WAL_LIMIT {
+            return Err(storage_error(
+                "peer WAL capacity reached; checkpoint support is required",
+            ));
+        }
+        self.reserve(size)?;
+        self.file.write_all(&frame).map_err(storage_error)?;
+        self.length += size;
+        self.records = self.records.saturating_add(1);
+        Ok(())
     }
     // Only rewrite may defer durability until the entire replacement is written.
     fn write_record(&mut self, batch: &WalBatch) -> Result<(), RaftError> {
@@ -2547,6 +2686,7 @@ impl Journal {
         entries: &[Entry],
         metadata: &mut Vec<u8>,
     ) -> Result<(), RaftError> {
+        #[derive(Clone, Copy, Default)]
         struct Fields {
             before_data: (usize, usize),
             before_context: (usize, usize),
@@ -2577,8 +2717,15 @@ impl Journal {
             prost::encoding::bytes::encode(5, &batch.hard_state, &mut *metadata);
         }
         let prefix_len = metadata.len();
-        let mut fields = Vec::with_capacity(entries.len());
-        for entry in entries {
+        let mut inline = [Fields::default(); 4];
+        let mut overflow;
+        let fields = if entries.len() <= inline.len() {
+            &mut inline[..entries.len()]
+        } else {
+            overflow = vec![Fields::default(); entries.len()];
+            &mut overflow
+        };
+        for (field, entry) in fields.iter_mut().zip(entries) {
             let before_data = metadata.len();
             prost::encoding::encode_key(
                 6,
@@ -2616,10 +2763,10 @@ impl Journal {
                 );
                 prost::encoding::encode_varint(entry.context.len() as u64, &mut *metadata);
             }
-            fields.push(Fields {
+            *field = Fields {
                 before_data: (before_data, before_data_end),
                 before_context: (before_context, metadata.len()),
-            });
+            };
         }
         let suffix_start = metadata.len();
         prost::encoding::uint64::encode_packed(12, &self.permitted, &mut *metadata);
@@ -2762,7 +2909,9 @@ pub type EarlyPacketSink = Box<dyn FnMut(Vec<PeerPacket>) -> Result<(), RaftErro
 
 /// One actual Raft peer. Remote votes and append acknowledgments enter only via `step`.
 pub struct DurablePeer {
+    compact_commit_watermarks: bool,
     early_sink: Option<EarlyPacketSink>,
+    early_voters: Option<BTreeSet<u64>>,
     pending_apply: u64,
     application_fetch_bytes: Option<u64>,
     bounded_apply: bool,
@@ -2809,6 +2958,174 @@ impl Drop for DurablePeer {
     }
 }
 impl DurablePeer {
+    /// Join a shared WAL durability coordinator on the journal's filesystem.
+    ///
+    /// Drive peers concurrently to share a barrier. Ready processing waits for
+    /// the batch result before advancing persistence-dependent consensus state.
+    /// Checkpoint publication still synchronizes its replacement and directory.
+    #[cfg(target_os = "linux")]
+    pub fn set_shared_wal_durability(
+        &mut self,
+        coordinator: Arc<SharedWalDurability>,
+    ) -> Result<(), RaftError> {
+        coordinator.check_file(&self.journal.file)?;
+        self.journal.shared_durability = Some(coordinator);
+        Ok(())
+    }
+
+    /// Drive multiple peers on this thread, syncing their staged WAL appends together.
+    ///
+    /// Results follow input order. The outer result reports batch configuration
+    /// errors before processing any peer. The inner results report each peer's
+    /// processing outcome. Checkpoint publication retains its own barriers.
+    #[cfg(target_os = "linux")]
+    pub fn process_ready_group(
+        peers: &mut [Self],
+        coordinator: &SharedWalDurability,
+        apply: impl FnMut(u64, u64, ApplicationBatch<'_>) -> Result<usize, RaftError>,
+        restore: impl FnMut(u64, u64, LogId, &mut dyn Read, u64) -> Result<RestoreDecision, RaftError>,
+    ) -> Result<Vec<Result<Vec<PeerPacket>, RaftError>>, RaftError> {
+        let mut results = Vec::new();
+        Self::process_ready_group_into(peers, coordinator, apply, restore, &mut results)?;
+        Ok(results)
+    }
+
+    /// Like `process_ready_group`, with storage the caller can reuse across rounds.
+    /// A configuration error leaves the previous results in place.
+    #[cfg(target_os = "linux")]
+    pub fn process_ready_group_into(
+        peers: &mut [Self],
+        coordinator: &SharedWalDurability,
+        apply: impl FnMut(u64, u64, ApplicationBatch<'_>) -> Result<usize, RaftError>,
+        restore: impl FnMut(u64, u64, LogId, &mut dyn Read, u64) -> Result<RestoreDecision, RaftError>,
+        results: &mut Vec<Result<Vec<PeerPacket>, RaftError>>,
+    ) -> Result<(), RaftError> {
+        if peers.len() > coordinator.capacity() {
+            return Err(invalid("peer group exceeds the shared WAL batch capacity"));
+        }
+        for peer in peers.iter() {
+            coordinator.check_file(&peer.journal.file)?;
+            if peer.apply_pipeline.is_some() {
+                return Err(invalid("group processing requires synchronous application"));
+            }
+        }
+        results.clear();
+        results.resize_with(peers.len(), || Ok(Vec::new()));
+        let single = peers.len() == 1;
+        let apply = std::cell::RefCell::new(apply);
+        let restore = std::cell::RefCell::new(restore);
+        const INLINE_PEERS: usize = 4;
+        let count = peers.len();
+        let inline_barriers: [_; INLINE_PEERS] = std::array::from_fn(|_| Cell::new(None));
+        let overflow_barriers;
+        let barriers = if count <= INLINE_PEERS {
+            &inline_barriers[..count]
+        } else {
+            overflow_barriers = (0..count).map(|_| Cell::new(None)).collect::<Vec<_>>();
+            &overflow_barriers[..]
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tasks = peers.iter_mut().zip(barriers).map(|(peer, barrier)| {
+                let group = peer.options.group_id;
+                let node = peer.options.node_id;
+                let apply = &apply;
+                let restore = &restore;
+                peer.process_application_with_barrier(
+                    move |entries| match apply.borrow_mut()(
+                        group,
+                        node,
+                        ApplicationBatch { entries },
+                    ) {
+                        Ok(consumed) => ApplyProgress {
+                            consumed,
+                            error: None,
+                        },
+                        Err(error) => ApplyProgress {
+                            consumed: 0,
+                            error: Some(error),
+                        },
+                    },
+                    move |id, reader, length| restore.borrow_mut()(group, node, id, reader, length),
+                    Some(if single {
+                        ReadyBarrier::Single(coordinator)
+                    } else {
+                        ReadyBarrier::Deferred {
+                            coordinator,
+                            signal: barrier,
+                        }
+                    }),
+                )
+            });
+            if count <= INLINE_PEERS {
+                let [first, second, third, fourth] = std::array::from_fn(|_| tasks.next());
+                let mut first = std::pin::pin!(first);
+                let mut second = std::pin::pin!(second);
+                let mut third = std::pin::pin!(third);
+                let mut fourth = std::pin::pin!(fourth);
+                let mut runs = [
+                    first.as_mut().as_pin_mut(),
+                    second.as_mut().as_pin_mut(),
+                    third.as_mut().as_pin_mut(),
+                    fourth.as_mut().as_pin_mut(),
+                ];
+                Self::drive_ready_group(&mut runs[..count], barriers, coordinator, results)
+            } else {
+                let mut runs: Vec<_> = tasks.map(|future| Some(Box::pin(future))).collect();
+                Self::drive_ready_group(&mut runs, barriers, coordinator, results)
+            }
+        }));
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(panic) => {
+                // Dropping a paused Ready abandons its in-memory continuation.
+                // Fence the group so it must recover from the journal.
+                for peer in peers {
+                    peer.failed = true;
+                }
+                results.clear();
+                std::panic::resume_unwind(panic)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drive_ready_group<P>(
+        runs: &mut [Option<std::pin::Pin<P>>],
+        barriers: &[Cell<Option<ReadyBarrierResume>>],
+        coordinator: &SharedWalDurability,
+        results: &mut [Result<Vec<PeerPacket>, RaftError>],
+    ) where
+        P: std::ops::DerefMut,
+        P::Target: Future<Output = Result<Vec<PeerPacket>, RaftError>>,
+    {
+        let mut remaining = runs.len();
+        let mut context = Context::from_waker(Waker::noop());
+        loop {
+            for (run, result) in runs.iter_mut().zip(results.iter_mut()) {
+                let Some(future) = run else {
+                    continue;
+                };
+                if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                    *result = value;
+                    *run = None;
+                    remaining -= 1;
+                }
+            }
+            if remaining == 0 {
+                return;
+            }
+            let result = (remaining > 1).then(|| coordinator.sync_staged(None));
+            for (run, barrier) in runs.iter().zip(barriers) {
+                if run.is_some() {
+                    barrier.set(Some(match &result {
+                        Some(result) => ReadyBarrierResume::GroupSynced(result.clone()),
+                        None => ReadyBarrierResume::SyncFile,
+                    }));
+                }
+            }
+        }
+    }
+
     pub fn open(options: PeerOptions) -> Result<Self, RaftError> {
         Self::open_inner(options, Vec::new())
     }
@@ -2936,10 +3253,12 @@ impl DurablePeer {
             .as_ref()
             .map_or_else(BTreeSet::new, |roles| roles.witnesses.clone());
         let mut peer = Self {
+            compact_commit_watermarks: tuning.compact_commit_watermarks,
             pending_apply: config.applied,
             command_commit_synced: commit,
             application_fetch_bytes: tuning.application_read_budget(),
             early_sink: None,
+            early_voters: None,
             bounded_apply: tuning.max_apply_bytes.is_some(),
             automatic_elections: true,
             transfer_timeout_tick: tuning.transfer_timeout_tick,
@@ -3056,7 +3375,20 @@ impl DurablePeer {
     /// this peer stops like any other persistence failure.
     pub fn set_early_packet_sink(&mut self, sink: Option<EarlyPacketSink>) {
         self.early_sink = sink;
+        self.early_voters = None;
     }
+
+    /// Restrict early dispatch to the supplied destinations. Other packets are
+    /// returned after Ready processing. The existing sink setter clears this filter.
+    pub fn set_early_packet_sink_for_voters(
+        &mut self,
+        sink: EarlyPacketSink,
+        voters: impl IntoIterator<Item = u64>,
+    ) {
+        self.early_sink = Some(sink);
+        self.early_voters = Some(voters.into_iter().collect());
+    }
+
     pub fn commit_index(&self) -> u64 {
         self.raw.raft.raft_log.committed
     }
@@ -3206,14 +3538,15 @@ impl DurablePeer {
         self.healthy()?;
         Ok(self.journal.flushed_index)
     }
-    /// Durability barriers (`fsync`s of the WAL) this peer has issued since it was opened.
+    /// WAL durability requests this peer has issued since it was opened.
     ///
     /// A write costs one barrier however many records it needs, so this is the number to watch
-    /// for fsync cost: it should grow by one per Ready that carries entries or changes the term
+    /// for per-peer durability cost: it grows by one per Ready that carries entries or changes the term
     /// or vote, and not at all for a Ready that only advances the commit index. A checkpoint
     /// replaces the WAL file and counts the replacement's sync as one more, so the value never
     /// goes backwards. Not persisted: a reopened peer starts again from zero. A failed peer
-    /// refuses the value, as `persisted_wal_bytes` does.
+    /// refuses the value, as `persisted_wal_bytes` does. With shared durability, several
+    /// peers' requests can correspond to one filesystem sync.
     pub fn persisted_wal_barriers(&self) -> Result<u64, RaftError> {
         self.healthy()?;
         Ok(self.journal.barriers)
@@ -4677,15 +5010,28 @@ impl DurablePeer {
     }
     fn process_application_inner(
         &mut self,
+        apply: impl FnMut(&[Entry]) -> ApplyProgress,
+        restore: impl FnMut(LogId, &mut dyn Read, u64) -> Result<RestoreDecision, RaftError>,
+    ) -> Result<Vec<PeerPacket>, RaftError> {
+        let mut run = std::pin::pin!(self.process_application_with_barrier(apply, restore, None));
+        match run.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("an independent WAL barrier is synchronous"),
+        }
+    }
+
+    async fn process_application_with_barrier(
+        &mut self,
         mut apply: impl FnMut(&[Entry]) -> ApplyProgress,
         mut restore: impl FnMut(LogId, &mut dyn Read, u64) -> Result<RestoreDecision, RaftError>,
+        barrier: Option<ReadyBarrier<'_>>,
     ) -> Result<Vec<PeerPacket>, RaftError> {
         if let Err(error) = self.processing_allowed() {
             self.service_campaign_receipts(false);
             return Err(error);
         }
         self.service_campaign_receipts(false);
-        let result = (|| {
+        let result = async {
             self.service_apply_pipeline()?;
             self.service_append_window()?;
             // Invalid incoming transfer bytes are rejected just like step errors.
@@ -4698,7 +5044,9 @@ impl DurablePeer {
                     self.accept_received_checkpoint(message)?;
                 }
             }
-            let mut output = self.process_inner(&mut apply, &mut restore)?;
+            let mut output = self
+                .process_inner(&mut apply, &mut restore, barrier)
+                .await?;
             // Raft may advance through matching entries without installing the received image.
             if self
                 .incoming_payload
@@ -4725,7 +5073,8 @@ impl DurablePeer {
                 output.clear();
             }
             Ok(output)
-        })();
+        }
+        .await;
         let result = self.store.cache.check().and(result);
         if result.is_err() {
             self.failed = true;
@@ -4797,10 +5146,11 @@ impl DurablePeer {
         }
         Ok(())
     }
-    fn apply_waiting(
+    async fn apply_waiting(
         &mut self,
         entries: Vec<Entry>,
         apply: &mut impl FnMut(&[Entry]) -> ApplyProgress,
+        barrier: Option<ReadyBarrier<'_>>,
     ) -> Result<bool, RaftError> {
         if self.apply_pipeline.is_some() {
             return self.issue_application_tasks(entries);
@@ -4838,7 +5188,10 @@ impl DurablePeer {
                 .iter()
                 .position(|entry| entry.entry_type != EntryType::EntryNormal as i32)
                 .map_or(entries.len(), |length| offset + length);
-            self.sync_application_commands(&entries[offset..end])?;
+            if let Some(commit) = self.application_command_commit(&entries[offset..end])? {
+                self.sync_ready_wal(barrier).await?;
+                self.command_commit_synced = commit;
+            }
             let progress = apply(&entries[offset..end]);
             if progress.consumed > end - offset {
                 return Err(invalid("application consumed beyond the supplied batch"));
@@ -4861,10 +5214,113 @@ impl DurablePeer {
         Ok(false)
     }
 
-    fn process_inner(
+    fn stage_ready_append(
+        &mut self,
+        entries: &[Entry],
+        hard_state: Option<&HardState>,
+    ) -> Result<StagedReadyAppend, RaftError> {
+        let previous = self
+            .store
+            .initial_state()
+            .map_err(storage_error)?
+            .hard_state;
+        let mut record = std::mem::take(&mut self.journal.ready_batch);
+        record.version = 1;
+        record.group = self.options.group_id;
+        record.node = self.options.node_id;
+        record.voters.clone_from(&self.options.voters);
+        record.permitted.clear();
+        record.durable_commands = false;
+        record.hard_state.clear();
+        if let Some(state) = hard_state {
+            state
+                .encode(&mut record.hard_state)
+                .map_err(storage_error)?;
+        }
+        // Commit-only changes describe entries already made durable by a quorum.
+        // Entries, term changes and votes still require a barrier.
+        let commit_only = entries.is_empty()
+            && hard_state.is_some_and(|hs| hs.term == previous.term && hs.vote == previous.vote);
+        let durable_commit = if let Some(state) = hard_state.filter(|state| {
+            commit_only
+                && self.compact_commit_watermarks
+                && !self.journal.chain
+                && state.commit > previous.commit
+        }) {
+            self.journal
+                .append_compact_watermark(state.commit, record.group, record.node)?;
+            None
+        } else if commit_only {
+            self.journal.append_unsynced(&record)?;
+            None
+        } else {
+            self.journal
+                .stage_decoded_ready(&mut record, entries, &previous)?;
+            Some(hard_state.unwrap_or(&previous).commit)
+        };
+        Ok(StagedReadyAppend {
+            record,
+            durable_commit,
+        })
+    }
+
+    fn install_ready_append(
+        &mut self,
+        staged: StagedReadyAppend,
+        entries: &[Entry],
+        hard_state: Option<HardState>,
+    ) -> Result<(), RaftError> {
+        install_decoded(
+            &self.store,
+            &staged.record,
+            SnapshotSource::Journal,
+            entries,
+            hard_state,
+        )?;
+        self.journal.ready_batch = staged.record;
+        if let Some(commit) = staged.durable_commit {
+            self.command_commit_synced = self.command_commit_synced.max(commit);
+        }
+        self.store
+            .refresh_cache(&self.options, self.journal.length, false)
+    }
+
+    async fn sync_ready_wal(&mut self, barrier: Option<ReadyBarrier<'_>>) -> Result<(), RaftError> {
+        match barrier {
+            Some(ReadyBarrier::Deferred {
+                #[cfg(target_os = "linux")]
+                coordinator,
+                signal,
+            }) => {
+                #[cfg(target_os = "linux")]
+                coordinator.check_file(&self.journal.file)?;
+                self.journal.barriers = self.journal.barriers.saturating_add(1);
+                match poll_fn(|_| signal.take().map_or(Poll::Pending, Poll::Ready)).await {
+                    ReadyBarrierResume::GroupSynced(result) => result,
+                    ReadyBarrierResume::SyncFile => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            coordinator.sync_staged(Some(&self.journal.file))
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        unreachable!()
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some(ReadyBarrier::Single(coordinator)) => {
+                self.journal.barriers = self.journal.barriers.saturating_add(1);
+                coordinator.sync_staged(Some(&self.journal.file))
+            }
+            None => self.journal.sync_append(),
+        }
+    }
+
+    async fn process_inner(
         &mut self,
         apply: &mut impl FnMut(&[Entry]) -> ApplyProgress,
         restore: &mut impl FnMut(LogId, &mut dyn Read, u64) -> Result<RestoreDecision, RaftError>,
+        barrier: Option<ReadyBarrier<'_>>,
     ) -> Result<Vec<PeerPacket>, RaftError> {
         self.expire_read_deadlines()?;
         let mut output = Vec::new();
@@ -4883,7 +5339,7 @@ impl DurablePeer {
                     self.attempt_restore(restore)?;
                 }
                 if self.pending_restore.is_none() && !deferred && !applied_batch {
-                    self.apply_waiting(Vec::new(), apply)?;
+                    self.apply_waiting(Vec::new(), apply, barrier).await?;
                 }
                 break;
             }
@@ -4910,7 +5366,28 @@ impl DurablePeer {
             let mut early = self.packets(ready.take_messages())?;
             if !early.is_empty() && ready.snapshot().is_empty() {
                 if let Some(sink) = self.early_sink.as_mut() {
-                    sink(std::mem::take(&mut early))?;
+                    if let Some(voters) = &self.early_voters {
+                        let previously_queued = output.len();
+                        early.retain_mut(|packet| {
+                            let dispatch_now = voters.contains(&packet.to)
+                                && !output[..previously_queued]
+                                    .iter()
+                                    .any(|queued: &PeerPacket| queued.to == packet.to);
+                            if !dispatch_now {
+                                // The caller receives this batch only after persistence succeeds.
+                                output.push(PeerPacket {
+                                    to: packet.to,
+                                    bytes: std::mem::take(&mut packet.bytes),
+                                });
+                            }
+                            dispatch_now
+                        });
+                        if !early.is_empty() {
+                            sink(std::mem::take(&mut early))?;
+                        }
+                    } else {
+                        sink(std::mem::take(&mut early))?;
+                    }
                 }
             }
             if !ready.snapshot().is_empty() {
@@ -4979,40 +5456,11 @@ impl DurablePeer {
                 }
                 self.incoming_payload = None;
             } else if ready.hs().is_some() || !ready.entries().is_empty() {
-                let mut record = batch(&self.options, ready.hs(), &[]);
-                let previous = self
-                    .store
-                    .initial_state()
-                    .map_err(storage_error)?
-                    .hard_state;
-                // A Ready that moves only the commit index follows entries that are already synced,
-                // so it takes no barrier of its own. Costing one made every write pay two fsyncs,
-                // the second to persist a number a restart recomputes. Any term or vote change,
-                // and any Ready carrying entries, still syncs.
-                let commit_only = ready.entries().is_empty()
-                    && ready
-                        .hs()
-                        .is_some_and(|hs| hs.term == previous.term && hs.vote == previous.vote);
-                if commit_only {
-                    self.journal.append_unsynced(&record)?;
-                } else {
-                    self.journal
-                        .append_decoded_ready(&mut record, ready.entries(), &previous)?;
+                let staged = self.stage_ready_append(ready.entries(), ready.hs())?;
+                if staged.durable_commit.is_some() {
+                    self.sync_ready_wal(barrier).await?;
                 }
-                install_decoded(
-                    &self.store,
-                    &record,
-                    SnapshotSource::Journal,
-                    ready.entries(),
-                    ready.hs().cloned(),
-                )?;
-                if !commit_only {
-                    self.command_commit_synced = self
-                        .command_commit_synced
-                        .max(ready.hs().unwrap_or(&previous).commit);
-                }
-                self.store
-                    .refresh_cache(&self.options, self.journal.length, false)?;
+                self.install_ready_append(staged, ready.entries(), ready.hs().cloned())?;
             }
             output.extend(early);
             output.extend(self.packets(ready.take_persisted_messages())?);
@@ -5034,7 +5482,7 @@ impl DurablePeer {
                 restore_attempted = true;
             }
             if self.pending_restore.is_none() && !deferred {
-                deferred = self.apply_waiting(entries, apply)?;
+                deferred = self.apply_waiting(entries, apply, barrier).await?;
                 applied_batch = true;
             }
             if self.bounded_apply {
@@ -5047,6 +5495,257 @@ impl DurablePeer {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_shared_wal_barrier_prevents_application() {
+        use super::*;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut peer = DurablePeer::open(PeerOptions {
+            group_id: 1,
+            node_id: 1,
+            voters: vec![1],
+            wal_path: directory.path().join("peer.wal"),
+        })
+        .unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        let shared =
+            Arc::new(SharedWalDurability::new(directory.path(), Duration::ZERO, 1).unwrap());
+        peer.set_shared_wal_durability(Arc::clone(&shared)).unwrap();
+        shared.fail_sync_for_test();
+        peer.propose(vec![42]).unwrap();
+        assert!(peer
+            .process_ready(|_, _| panic!("applied a proposal after a failed sync"))
+            .is_err());
+        assert!(peer.propose(vec![43]).is_err());
+        assert_eq!(shared.barriers(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_single_driver_barrier_fences_every_staged_peer() {
+        use super::*;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut peers = [1, 2].map(|group_id| {
+            let mut peer = DurablePeer::open(PeerOptions {
+                group_id,
+                node_id: 1,
+                voters: vec![1],
+                wal_path: directory.path().join(format!("{group_id}.wal")),
+            })
+            .unwrap();
+            peer.campaign().unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            peer.propose(vec![42]).unwrap();
+            peer
+        });
+        let shared = SharedWalDurability::new(directory.path(), Duration::ZERO, 2).unwrap();
+        shared.fail_sync_for_test();
+        let outcomes = DurablePeer::process_ready_group(
+            &mut peers,
+            &shared,
+            |_, _, _| panic!("applied after a failed group sync"),
+            |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+        )
+        .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert!(outcomes.iter().all(Result::is_err));
+        assert!(peers.iter_mut().all(|peer| peer.propose(vec![43]).is_err()));
+        assert_eq!(shared.barriers(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn single_driver_replicates_two_groups_through_independent_quorums() {
+        use super::*;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let options = |node: usize, group: usize| PeerOptions {
+            group_id: group as u64 + 1,
+            node_id: node as u64 + 1,
+            voters: vec![1, 2, 3],
+            wal_path: directory.path().join(format!("{node}-{group}.wal")),
+        };
+        let open = || -> [[DurablePeer; 2]; 3] {
+            std::array::from_fn(|node| {
+                std::array::from_fn(|group| DurablePeer::open(options(node, group)).unwrap())
+            })
+        };
+        let coordinators: [_; 3] = std::array::from_fn(|_| {
+            SharedWalDurability::new(directory.path(), Duration::ZERO, 2).unwrap()
+        });
+        let mut applied: [[Vec<Vec<u8>>; 2]; 3] = Default::default();
+        let pump = |hosts: &mut [[DurablePeer; 2]; 3], applied: &mut [[Vec<Vec<u8>>; 2]; 3]| {
+            for _ in 0..32 {
+                let mut packets = Vec::new();
+                for ((host, coordinator), state) in
+                    hosts.iter_mut().zip(&coordinators).zip(applied.iter_mut())
+                {
+                    let results = DurablePeer::process_ready_group(
+                        host,
+                        coordinator,
+                        |group, _, batch| {
+                            state[group as usize - 1].extend(
+                                batch
+                                    .iter()
+                                    .filter(|entry| !entry.payload.is_empty())
+                                    .map(|entry| entry.payload.to_vec()),
+                            );
+                            Ok(batch.len())
+                        },
+                        |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+                    )
+                    .unwrap();
+                    for (group, result) in results.into_iter().enumerate() {
+                        packets.extend(result.unwrap().into_iter().map(|packet| (group, packet)));
+                    }
+                }
+                if packets.is_empty() {
+                    return;
+                }
+                for (group, packet) in packets {
+                    hosts[packet.to as usize - 1][group]
+                        .step(&packet.bytes)
+                        .unwrap();
+                }
+            }
+            panic!("quorum packet exchange did not settle");
+        };
+        let mut hosts = open();
+        for peer in &mut hosts[0] {
+            peer.campaign().unwrap();
+        }
+        pump(&mut hosts, &mut applied);
+        assert!(hosts[0].iter().all(DurablePeer::is_leader));
+        for (group, peer) in hosts[0].iter_mut().enumerate() {
+            peer.propose_with_options(
+                PeerProposalOptions {
+                    durable_command: true,
+                    ..Default::default()
+                },
+                vec![group as u8 + 1],
+            )
+            .unwrap();
+        }
+        let before = coordinators[0].barriers();
+        let pending = DurablePeer::process_ready_group(
+            &mut hosts[0],
+            &coordinators[0],
+            |_, _, batch| {
+                assert!(batch.iter().all(|entry| entry.payload.is_empty()));
+                Ok(batch.len())
+            },
+            |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+        )
+        .unwrap();
+        assert_eq!(coordinators[0].barriers() - before, 1);
+        for (group, result) in pending.into_iter().enumerate() {
+            let packets = result.unwrap();
+            assert!(!packets.is_empty());
+            for packet in packets {
+                hosts[packet.to as usize - 1][group]
+                    .step(&packet.bytes)
+                    .unwrap();
+            }
+        }
+        pump(&mut hosts, &mut applied);
+        assert_eq!(coordinators[0].barriers() - before, 2);
+        for state in &applied {
+            assert_eq!(*state, [vec![vec![1]], vec![vec![2]]]);
+        }
+        drop(hosts);
+        let mut replayed = Default::default();
+        pump(&mut open(), &mut replayed);
+        assert_eq!(replayed, applied);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn separate_groups_share_a_wal_barrier_and_replay() {
+        check_shared_wal_rounds::<4>();
+        check_shared_wal_rounds::<5>();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_shared_wal_rounds<const GROUPS: usize>() {
+        use super::*;
+        use std::time::Duration;
+
+        const ROUNDS: u8 = 6;
+        let directory = tempfile::tempdir().unwrap();
+        let shared = Arc::new(
+            SharedWalDurability::new(directory.path(), Duration::from_secs(5), GROUPS).unwrap(),
+        );
+        let options: [_; GROUPS] = std::array::from_fn(|index| PeerOptions {
+            group_id: index as u64 + 1,
+            node_id: 1,
+            voters: vec![1],
+            wal_path: directory.path().join(format!("{}.wal", index + 1)),
+        });
+        let mut peers = options.clone().map(|option| {
+            let mut peer = DurablePeer::open(option).unwrap();
+            peer.campaign().unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            peer.set_shared_wal_durability(Arc::clone(&shared)).unwrap();
+            peer
+        });
+        let mut expected_barriers = 0;
+        for round in 0..ROUNDS {
+            let durable = round % 2 == 0;
+            for (index, peer) in peers.iter_mut().enumerate() {
+                peer.propose_with_options(
+                    PeerProposalOptions {
+                        durable_command: durable,
+                        ..Default::default()
+                    },
+                    vec![index as u8 + 1, round],
+                )
+                .unwrap();
+            }
+            if durable {
+                for outcome in DurablePeer::process_ready_group(
+                    &mut peers,
+                    &shared,
+                    |_, _, batch| Ok(batch.len()),
+                    |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+                )
+                .unwrap()
+                {
+                    outcome.unwrap();
+                }
+            } else {
+                std::thread::scope(|scope| {
+                    for peer in &mut peers {
+                        scope.spawn(|| peer.process_ready(|_, _| Ok(())).unwrap());
+                    }
+                });
+            }
+            expected_barriers += if durable { 2 } else { 1 };
+            assert_eq!(shared.barriers(), expected_barriers);
+        }
+        drop(peers);
+        for (index, option) in options.into_iter().enumerate() {
+            let mut peer = DurablePeer::open(option).unwrap();
+            let mut commands = Vec::new();
+            peer.process_ready(|_, data| {
+                if !data.is_empty() {
+                    commands.push(data.to_vec());
+                }
+                Ok(())
+            })
+            .unwrap();
+            let expected: Vec<_> = (0..ROUNDS)
+                .map(|round| vec![index as u8 + 1, round])
+                .collect();
+            assert_eq!(commands, expected);
+        }
+    }
+
     /// One durable append costs about one block whatever the record holds, so what an append costs
     /// is decided by how many entries share a barrier -- not by the size of the record. Batching is
     /// the first lever and the envelope only the second; shrinking a record buys nothing unbatched.
@@ -5127,8 +5826,10 @@ mod tests {
         );
 
         journal
-            .append_decoded_ready(&mut record, &entries, &HardState::default())
+            .stage_decoded_ready(&mut record, &entries, &HardState::default())
             .unwrap();
+        assert_eq!(journal.barriers, barriers_before);
+        journal.sync_append().unwrap();
 
         let barriers = journal.barriers - barriers_before;
         let records = journal.records - records_before;
@@ -6282,7 +6983,9 @@ mod tests {
             if count > expected_records {
                 assert!(suffix_bytes < individual_bytes);
             }
-            println!("suffix_entries={count} value_bytes={width} individual_bytes={individual_bytes} batched_bytes={suffix_bytes} records={records}");
+            println!(
+                "suffix_entries={count} value_bytes={width} individual_bytes={individual_bytes} batched_bytes={suffix_bytes} records={records}"
+            );
             if count == 0 {
                 let oversized = Entry {
                     index: 2,
@@ -7152,6 +7855,15 @@ mod tests {
     /// be the length from before that Ready, because the entry is not written yet.
     #[test]
     fn a_leaders_append_packets_leave_before_its_journal_is_synced() {
+        check_leader_early_dispatch(false);
+    }
+
+    #[test]
+    fn filtered_early_dispatch_returns_other_destinations() {
+        check_leader_early_dispatch(true);
+    }
+
+    fn check_leader_early_dispatch(filtered: bool) {
         use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
         let _fixture = PROCESS_FIXTURE.read().unwrap();
@@ -7166,13 +7878,21 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<(u64, u64, usize)>::new()));
         let before = Arc::new(AtomicU64::new(0));
         let (log, mark, path) = (Arc::clone(&seen), Arc::clone(&before), wal.clone());
-        peer.set_early_packet_sink(Some(Box::new(move |packets| {
+        let sink: EarlyPacketSink = Box::new(move |packets| {
+            if filtered {
+                assert!(packets.iter().all(|packet| packet.to == 2));
+            }
             let now = std::fs::metadata(&path).unwrap().len();
             log.lock()
                 .unwrap()
                 .push((now, mark.load(AtomicOrdering::SeqCst), packets.len()));
             Ok(())
-        })));
+        });
+        if filtered {
+            peer.set_early_packet_sink_for_voters(sink, [2]);
+        } else {
+            peer.set_early_packet_sink(Some(sink));
+        }
 
         before.store(length(&wal), AtomicOrdering::SeqCst);
         peer.campaign().unwrap();
@@ -7219,10 +7939,53 @@ mod tests {
             after > before.load(AtomicOrdering::SeqCst),
             "the winning Ready must have persisted the leader's first entry"
         );
-        assert!(
-            returned.is_empty(),
-            "a packet given to the sink must not also be returned"
-        );
+        if filtered {
+            assert!(!returned.is_empty());
+            assert!(returned.iter().all(|packet| packet.to == 3));
+        } else {
+            assert!(
+                returned.is_empty(),
+                "a packet given to the sink must not also be returned"
+            );
+        }
+    }
+
+    #[test]
+    fn early_sink_cannot_send_a_vote_before_it_is_durable() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        for fail_wal in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = options(directory.path().join("peer.wal"));
+            config.voters = vec![1, 2, 3];
+            let mut peer = DurablePeer::open(config.clone()).unwrap();
+            peer.set_early_packet_sink(Some(Box::new(|_| {
+                panic!("a follower exposed a vote through the early sink");
+            })));
+            if fail_wal {
+                peer.journal.file = File::open(&config.wal_path).unwrap();
+            }
+            let request = Message {
+                msg_type: MessageType::MsgRequestVote.into(),
+                from: 2,
+                to: 1,
+                term: 1,
+                ..Default::default()
+            };
+            peer.step(&encode_packet(config.group_id, &request).unwrap())
+                .unwrap();
+            let result = peer.process_ready(|_, _| Ok(()));
+            if fail_wal {
+                assert!(result.is_err());
+            } else {
+                let packets = result.unwrap();
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].to, 2);
+                drop(peer);
+                let reopened = DurablePeer::open(config).unwrap();
+                let state = reopened.store.initial_state().unwrap().hard_state;
+                assert_eq!((state.term, state.vote), (1, 2));
+            }
+        }
     }
 
     /// The public counters are what a host reads to see its own fsync cost.
@@ -7916,6 +8679,62 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
     #[test]
+    fn compact_watermark_replays_and_is_visible_to_every_log_reader() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path().join("peer.wal"));
+        let mut peer = DurablePeer::open(options.clone()).unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        let previous = peer.store.initial_state().unwrap().hard_state;
+        let index = peer.store.last_index().unwrap() + 1;
+        let entry = Entry {
+            term: previous.term,
+            index,
+            data: b"durable write".to_vec(),
+            ..Default::default()
+        };
+        peer.journal
+            .append(&batch(&options, None, std::slice::from_ref(&entry)))
+            .unwrap();
+        drop(peer);
+
+        let original = std::fs::read(&options.wal_path).unwrap();
+        let frame = encode_commit_watermark(
+            index,
+            options.group_id,
+            options.node_id,
+            original.len() as u64,
+        );
+
+        for stop in 0..frame.len() {
+            std::fs::write(&options.wal_path, [&original[..], &frame[..stop]].concat()).unwrap();
+            let peer = DurablePeer::open(options.clone()).unwrap();
+            assert_eq!(peer.store.initial_state().unwrap().hard_state, previous);
+        }
+        let complete = [&original[..], &frame[..]].concat();
+        std::fs::write(&options.wal_path, &complete).unwrap();
+        let peer = DurablePeer::open(options.clone()).unwrap();
+        let hard_state = peer.store.initial_state().unwrap().hard_state;
+        assert_eq!(hard_state.commit, index);
+        assert_eq!(
+            (hard_state.term, hard_state.vote),
+            (previous.term, previous.vote)
+        );
+        let mut reader = peer.capture_log_reader().unwrap();
+        reader.verify().unwrap();
+        assert_eq!(reader.entries(index, index + 1, None).unwrap(), [entry]);
+        assert!(reader.scrub_step(0, u64::MAX).unwrap().done);
+        drop(reader);
+        drop(peer);
+
+        let mut damaged = complete;
+        *damaged.last_mut().unwrap() ^= 1;
+        std::fs::write(&options.wal_path, damaged).unwrap();
+        assert!(DurablePeer::open(options).is_err());
+    }
+
+    #[test]
     fn wal_corruption_and_each_torn_final_append_are_handled_safely() {
         let _fixture = PROCESS_FIXTURE.read().unwrap();
         let path = path("damage");
@@ -8346,7 +9165,13 @@ mod tests {
             };
             println!(
                 "round {round}: off {:.0} us (log {} file {}) on {:.0} us (log {} file {}) ratio {:.2}",
-                off.0, off.1, off.2, on.0, on.1, on.2, off.0 / on.0
+                off.0,
+                off.1,
+                off.2,
+                on.0,
+                on.1,
+                on.2,
+                off.0 / on.0
             );
             ratios.push(off.0 / on.0);
         }

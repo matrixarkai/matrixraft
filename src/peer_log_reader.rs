@@ -238,6 +238,7 @@ impl PeerLogReader {
         while remaining > 0 {
             let (mut record, wire, _) = Self::read_record(
                 &identity,
+                self.length - remaining,
                 &mut input,
                 &mut remaining,
                 &mut bytes,
@@ -247,7 +248,9 @@ impl PeerLogReader {
                 EntryView::checked_decode(encoded, &self.witness_identity)?;
             }
             drop(record);
-            bytes = wire.try_into_mut().unwrap_or_default();
+            if !wire.is_empty() {
+                bytes = wire.try_into_mut().unwrap_or_default();
+            }
         }
         Ok(())
     }
@@ -260,6 +263,13 @@ impl PeerLogReader {
         high: u64,
         max_bytes: Option<u64>,
     ) -> Result<Vec<Entry>, RaftError> {
+        let identity = Identity {
+            group: self.group,
+            node: self.node,
+            voters: &self.voters,
+            permitted: &self.permitted,
+            witness_identity: &self.witness_identity,
+        };
         self.file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
         let mut input = (&mut self.file).take(self.length);
         let mut remaining = self.length;
@@ -269,53 +279,14 @@ impl PeerLogReader {
         let mut validation = Vec::new();
         let mut bytes = prost::bytes::BytesMut::new();
         while remaining > 0 {
-            if remaining < 24 {
-                return Err(storage_error("incomplete captured peer log header"));
-            }
-            let mut header = [0; 24];
-            input.read_exact(&mut header).map_err(storage_error)?;
-            let tail = match &header[..4] {
-                magic if magic == MAGIC => 0u64,
-                magic if magic == MAGIC_ZERO_TAIL => 1,
-                _ => return Err(storage_error("captured peer log header checksum mismatch")),
-            };
-            if digest(&header[..8]) != u64::from_be_bytes(header[8..16].try_into().unwrap()) {
-                return Err(storage_error("captured peer log header checksum mismatch"));
-            }
-            let size = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
-            if size == 0 || size > LIMIT || size as u64 + tail > remaining - 24 {
-                return Err(storage_error("invalid captured peer log record size"));
-            }
-            bytes.resize(size, 0);
-            input.read_exact(&mut bytes).map_err(storage_error)?;
-            remaining -= 24 + size as u64 + tail;
-            if tail == 1 {
-                let mut last = [0u8; 1];
-                input.read_exact(&mut last).map_err(storage_error)?;
-                if last[0] != 0 && last[0] != FRAME_END {
-                    return Err(storage_error("captured peer log frame terminator damaged"));
-                }
-            }
-            if digest(&bytes) != u64::from_be_bytes(header[16..24].try_into().unwrap()) {
-                return Err(storage_error("captured peer log payload checksum mismatch"));
-            }
-            let wire = std::mem::take(&mut bytes).freeze();
-            let mut record = WalBatch::decode(wire.clone()).map_err(storage_error)?;
-            if !matches!(
-                (record.version, record.snapshot.is_empty()),
-                (1, true) | (2, false) | (3, false) | (4, false)
-            ) || (record.version == 4) == record.payload_manifest.is_empty()
-                || record.group != self.group
-                || record.node != self.node
-                || record.voters != self.voters
-                || record.permitted != self.permitted
-                || !witness_identity::matches(&self.witness_identity, &record.witness_identity)
-                || !exact_batch_encoding(&record, &wire, &mut validation)
-            {
-                return Err(storage_error(
-                    "captured peer log identity or encoding mismatch",
-                ));
-            }
+            let (mut record, wire, _) = Self::read_record(
+                &identity,
+                self.length - remaining,
+                &mut input,
+                &mut remaining,
+                &mut bytes,
+                &mut validation,
+            )?;
             for (position, encoded) in std::mem::take(&mut record.entries).into_iter().enumerate() {
                 let entry = EntryView::checked_decode(encoded, &self.witness_identity)?;
                 if position == 0 && !selected.is_empty() && highest_selected >= entry.index {
@@ -341,7 +312,9 @@ impl PeerLogReader {
                 selected.push(entry.into_owned());
             }
             drop(record);
-            bytes = wire.try_into_mut().unwrap_or_default();
+            if !wire.is_empty() {
+                bytes = wire.try_into_mut().unwrap_or_default();
+            }
         }
         if selected.first().map(|entry| entry.index) != Some(low)
             || selected
@@ -395,6 +368,7 @@ impl PeerLogReader {
             let before = remaining;
             let (mut record, wire, _) = Self::read_record(
                 &identity,
+                self.length - remaining,
                 &mut input,
                 &mut remaining,
                 &mut bytes,
@@ -405,7 +379,9 @@ impl PeerLogReader {
             }
             drop(record);
             at += before - remaining;
-            bytes = wire.try_into_mut().unwrap_or_default();
+            if !wire.is_empty() {
+                bytes = wire.try_into_mut().unwrap_or_default();
+            }
         }
         Ok(ScrubStep {
             next: at,
@@ -442,6 +418,7 @@ impl PeerLogReader {
     /// body size.
     fn read_record(
         identity: &Identity<'_>,
+        offset: u64,
         input: &mut impl Read,
         remaining: &mut u64,
         bytes: &mut prost::bytes::BytesMut,
@@ -452,6 +429,11 @@ impl PeerLogReader {
         }
         let mut header = [0; 24];
         input.read_exact(&mut header).map_err(storage_error)?;
+        if header[..4] == COMMIT_WATERMARK_MAGIC[..4] {
+            decode_commit_watermark(&header, identity.group, identity.node, offset)?;
+            *remaining -= header.len() as u64;
+            return Ok((WalBatch::default(), prost::bytes::Bytes::new(), 0));
+        }
         let tail = match &header[..4] {
             magic if magic == MAGIC => 0u64,
             magic if magic == MAGIC_ZERO_TAIL => 1,
@@ -519,6 +501,7 @@ impl PeerLogReader {
         while remaining > 0 {
             let (mut record, wire, size) = Self::read_record(
                 &identity,
+                self.length - remaining,
                 &mut input,
                 &mut remaining,
                 &mut bytes,
@@ -548,7 +531,9 @@ impl PeerLogReader {
                 });
             }
             drop(record);
-            bytes = wire.try_into_mut().unwrap_or_default();
+            if !wire.is_empty() {
+                bytes = wire.try_into_mut().unwrap_or_default();
+            }
             offset = end_offset;
         }
         if index.records.len() + added.len() > INDEX_RECORD_CAP {
@@ -599,6 +584,7 @@ impl PeerLogReader {
             let mut input = (&mut self.file).take(remaining);
             let (mut record, wire, _) = Self::read_record(
                 &identity,
+                self.length - remaining,
                 &mut input,
                 &mut remaining,
                 &mut bytes,
@@ -620,7 +606,9 @@ impl PeerLogReader {
                 selected.push(entry.into_owned());
             }
             drop(record);
-            bytes = wire.try_into_mut().unwrap_or_default();
+            if !wire.is_empty() {
+                bytes = wire.try_into_mut().unwrap_or_default();
+            }
         }
         if selected.first().map(|entry| entry.index) != Some(low)
             || selected

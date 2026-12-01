@@ -51,6 +51,11 @@ The corresponding `propose_tracked_with_options` and
 `propose_batch_tracked_with_options` retain the ordinary receipt limits, deadlines,
 and ordered completion rules. Acceptance alone is still not a commit acknowledgment.
 
+A host can collect pending writes with the same proposal options and submit them
+with `propose_batch`. The returned log IDs match the input order, with one log
+entry per write. A batch shares an admission decision. Use the corresponding
+tracked batch API when each caller needs its own completion receipt.
+
 Commands retain the same payload and batch bounds as ordinary proposals. Their
 durability requirement survives replication, deferred application, cache eviction,
 restart, and checkpoint suffix rewrites. Repeated application attempts covered by
@@ -1108,11 +1113,217 @@ inside the noise of a shared machine. Appends still extend the file's length, so
 `fsync` still has to commit that change. A filesystem or device where allocating blocks
 is the expensive part may behave differently.
 
+## Compact commit watermarks
+
+`PeerTuning::compact_commit_watermarks` enables fixed 24-byte commit-only
+records in ordinary WALs. It defaults to off. Entry batches, election state,
+and zero-tail WALs use the existing encoding. A compact record advances the
+commit index while preserving the term and vote. It uses the same durability
+ordering as the existing commit-only record.
+
+Upgrade every runtime and WAL reader that opens the affected files before
+enabling the option. Disabling it switches subsequent writes to the existing
+format. Before downgrading, disable compact writes and verify that a completed
+checkpoint has rewritten each affected WAL in the existing format.
+
+Set `MATRIXRAFT_BENCH_COMPACT_WATERMARKS=1` to enable compact records in the
+five-voter SSH write benchmark and the two-quorum comparison.
+
+## Measuring durable writes across local processes
+
+To inspect durable writes across separate local processes, run:
+
+```sh
+cargo test --locked --features peer-runtime --test peer_process_transport \
+  independent_tcp_voters_commit_and_recover_after_process_restart -- --nocapture
+```
+
+Each row describes one proposal and receive batching configuration. WAL
+amplification sums logical file growth across peers. Replication amplification
+sums encoded Raft packet sizes before test transport framing. Both divide by
+the bytes submitted to the leader once. Allocation totals count allocation
+and reallocation requests on peer threads during request handling, Ready
+processing, and packet collection. The exchange timings include the loopback
+test router and serial delivery, so use them for diagnostics.
+
+When comparing WAL amplification, identify which files each counter covers.
+MatrixRaft counts framed records in the peer WAL, including state-only records.
+The baseline adapter samples growth of consensus segment files. If the baseline
+stores consensus metadata in separate files, segment growth omits that traffic.
+File length samples also omit rewrites that replace a file with one of the same
+size. Application database logs and device write amplification require their
+own measurements.
+
+The ignored `three_voter_write_failover_measurements` process test writes 256
+entries before stopping the leader and probes the survivors with a write every
+100 ms until one acknowledges. It times the first successful acknowledgment
+from the stop request, reporting shutdown time and probe attempts separately.
+It then measures client p99 for another 256 writes with two voters available
+and times catch-up from the restart request until the restarted voter reports
+all writes applied. It verifies the full payload history after timing. Set
+`MATRIXRAFT_BENCH_ELECTION_TICK_MS=200` to use 200 ms ticks instead of the
+default 100 ms, with the same nominal 1 s election and 200 ms heartbeat
+intervals.
+
+WAL growth and optional voter allocation samples cover the 256 post-election
+writes, before the stopped voter rejoins.
+
+Set `MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP=1` to checkpoint on the replacement
+leader before restarting the stopped voter. This run requires one snapshot
+restore and verifies the same applied history afterward. During this catch-up,
+the leader sends replication directly to the other voters. The benchmark
+reports encoded Raft bytes for that window. Set
+`MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT=1` as well to compress the application
+payload with gzip in the benchmark. The benchmark keeps the raw payload when
+gzip would enlarge it. This requires gzip on each voter. Set
+`MATRIXRAFT_BENCH_RANDOM_PAYLOADS=1` for reproducible high-entropy payloads.
+
+Set `MATRIXRAFT_BENCH_FILE_CHECKPOINT=1` together with snapshot catch-up to
+create a file-backed checkpoint and retain 16 subsequent writes in the log.
+The restarted voter must restore the checkpoint once, replay the retained
+writes, and match the full applied history.
+
+### Running the five-voter benchmark over SSH
+
+Use a controller that can reach each voter over TCP and SSH. Preinstall the
+matching release test binary on each MatrixRaft voter. The SSH launcher uses
+Python 3 on the controller and on each voter. Use a fresh, writable benchmark
+directory on each voter for each run, and keep it through the restart check.
+
+For voter IDs 1 through 5, export the corresponding variables with that ID
+substituted for `N`.
+
+| Variable | Value |
+| --- | --- |
+| `MATRIXRAFT_BENCH_VOTER_N_SSH` | Authorized SSH destination with key-based authentication |
+| `MATRIXRAFT_BENCH_VOTER_N_ADDR` | Numeric IP address and TCP port reachable by the controller and all voters |
+| `MATRIXRAFT_BENCH_VOTER_N_BIN` | Absolute path to the executable on the voter |
+| `MATRIXRAFT_BENCH_VOTER_N_DIR` | Absolute path to the voter-local benchmark directory |
+| `MATRIXRAFT_BENCH_VOTER_N_ALLOC_PRELOAD` | Voter-local allocator probe library path, when measuring process allocations |
+
+```sh
+export MATRIXRAFT_BENCH_PEER_LAUNCHER="$PWD/scripts/launch_benchmark_voter.py"
+export MATRIXRAFT_BENCH_SUPERVISE_PEERS=1 MATRIXRAFT_BENCH_DIRECT_WRITES=1
+export MATRIXRAFT_BENCH_EARLY_SEND=1 MATRIXRAFT_BENCH_PROPOSALS=512
+cargo test --release --features peer-runtime --test peer_process_transport \
+  five_voter_single_key_write_measurements -- --ignored --nocapture
+```
+
+With early dispatch enabled, set `MATRIXRAFT_BENCH_EARLY_QUORUM_ONLY=1` to
+send before the leader's WAL barrier to the lowest voter IDs needed alongside
+the leader for a quorum. The benchmark dispatches the other packets after
+Ready processing. Use this for latency comparisons where voter IDs identify
+the faster links.
+
+Direct-write runs report latency percentiles for initial leader Ready
+processing, time from initial Ready completion to the local commit reply, and
+the rest of the client round trip. Each phase is ranked independently across
+the same samples. To inspect all phases for a single end-to-end percentile,
+use the corresponding `quorum_latency_component` row.
+
+Set `MATRIXRAFT_BENCH_PAYLOAD_BYTES` to choose the payload size in bytes for the
+five-voter single-key, coalesced, and grouped write runs. The default is 4096.
+Use the same payload size in the
+baseline adapter when comparing amplification.
+
+For the baseline run, set each voter binary to its baseline server executable
+and point each voter directory at fresh storage. Set
+`BASELINE_RAFT_NATIVE_VOTER_HOSTS` to the five service hostnames or IPv4 addresses
+in voter order. The adapter uses ports `19390 + 100 * voter_id` through that
+value plus two. Supply the baseline executable paths and root expected by the
+adapter on the controller, then run the same workload.
+
+```sh
+export BASELINE_RAFT_NATIVE_VOTER_LAUNCHER="$PWD/scripts/launch_benchmark_voter.py"
+export BASELINE_RAFT_NATIVE_WAL_SCANNER="$PWD/scripts/sample_benchmark_wal.py"
+export BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS=0
+bash scripts/baseline_raft_native_kvbench_adapter.sh \
+  --workload single_key_writes --node-count 5 --iterations 512 \
+  --batch-size 1 --payload-size-bytes 4096
+```
+
+Set `MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS=1` for both runs when the same probe
+is available on all voters. The probe counts whole-process allocations.
+Use workload-window packet captures on the voter network for a matched IP-byte
+comparison. The MatrixRaft harness's encoded Raft packet sizes omit IP and TCP
+overhead.
+
 ## Persisting many groups on one host
 
-Every `DurablePeer` owns its own WAL file and issues its own durability barrier per
-Ready that needs one, so a host running many groups pays one `fsync` per group per
-round. How the host drives those groups matters far more than the number of files.
+By default every `DurablePeer` owns its own WAL file and issues its own
+`fsync` per Ready that needs one.
+
+On Linux, create a `SharedWalDurability` for a dedicated local WAL filesystem
+and pass clones of its `Arc` to `DurablePeer::set_shared_wal_durability`.
+When the host drives those peers concurrently, one filesystem-wide `syncfs`
+can make several Ready batches durable. If only one peer joins within the
+collection window, the coordinator syncs that peer's WAL file. Peers wait for
+the result before advancing persistence-dependent state. A sync error fails the batch and
+subsequent batches on that coordinator. Checkpoint publication retains its
+own file and directory syncs. Use Linux 5.8 or later for filesystem
+writeback error reporting through `syncfs`.
+
+The batching window trades latency for opportunities to share a barrier.
+`SharedWalDurability::barriers()` counts actual sync attempts, while each
+peer's WAL counter still counts its own durability requests.
+
+A host with one driver thread can call `DurablePeer::process_ready_group`
+with a bounded slice of peers and the coordinator. The call stages each
+peer's ordinary Ready writes, then issues a shared filesystem sync without
+waiting for the collection window. It resumes each peer after the barrier.
+When only one peer reaches a durability barrier, the call syncs that peer's
+WAL file directly.
+The per-peer results retain input order and identify which peers can emit
+packets or need recovery. The application and restore callbacks receive both
+the group and node IDs. A driver can reuse the result vector across rounds
+with `DurablePeer::process_ready_group_into`.
+
+On Linux, run the Ready-processing benchmark on the filesystem you want to
+measure. The positional arguments set the active group count and batch capacity.
+The environment variables set the concurrent collection window and stagger
+between worker starts, in microseconds.
+
+```sh
+MATRIXRAFT_BENCH_SHARED_WAL_WINDOW_US=500 \
+  cargo run --release --features peer-runtime --example shared_wal_latency -- 4 8
+MATRIXRAFT_BENCH_SHARED_WAL_WINDOW_US=500 MATRIXRAFT_BENCH_SHARED_WAL_STAGGER_US=200 \
+  cargo run --release --features peer-runtime --example shared_wal_latency -- 4 8
+```
+
+Each run reports 128 rounds of one 4 KiB proposal per group. Compare sync
+attempts and round latency across the independent, concurrent, and single-driver
+rows. The single driver receives its groups together, so the stagger only
+applies to the two threaded modes. When the number of groups exceeds capacity,
+the single driver processes multiple slices per round.
+
+To compare two quorums sharing the same five voter processes, build the
+`peer_process_transport` test executable with `--release --features peer-runtime`
+and configure the five SSH voters as described above. Put the same test
+executable on every voter. Use two sets of empty voter directories on the
+filesystem under test, one per mode. The test restarts voters using their
+existing directories to verify recovery, then changes the leader and verifies
+that a lagging voter catches up.
+
+Run the executable on the controller with parallel delivery enabled. Use
+`MATRIXRAFT_BENCH_INDEPENDENT_QUORUM_WALS=1` for the independent run and leave
+that variable unset for the shared run.
+
+```sh
+export MATRIXRAFT_BENCH_PEER_LAUNCHER="$PWD/scripts/launch_benchmark_voter.py"
+MATRIXRAFT_BENCH_SUPERVISE_PEERS=1 MATRIXRAFT_BENCH_PARALLEL_QUORUM_DELIVERY=1 \
+  "$controller_executable" --exact shared_processes::five_voter_shared_quorum_measurements \
+  --ignored --nocapture
+```
+
+Set `MATRIXRAFT_BENCH_SPARSE_QUORUM_WRITES=1` to write to only one group
+during the timed rounds. Both groups still participate in the recovery checks.
+
+The controller measures proposal replies and the time until each round's packet
+delivery settles. Voter Ready time is summed across all voters, including work
+they perform concurrently. Reported Raft bytes count encoded packets carried
+through the controller. Voter allocation counters cover request handling
+through Ready processing and packet collection, before reply serialization.
+The controller checks the full applied history outside the timed rounds.
 
 A micro-benchmark of the filesystem call alone (not of `DurablePeer` end to end)
 measured the cost of making one 340-byte record per group durable, per round, on one
@@ -1160,6 +1371,11 @@ Ready being durable: the core counts the leader's entry toward a quorum only aft
 a sink that receives those packets as soon as the Ready is taken, before the
 journal write and fsync, so replication to the followers overlaps the leader's own
 fsync instead of waiting behind it.
+
+Use `DurablePeer::set_early_packet_sink_for_voters` to overlap replication
+to selected voters only. Other destinations' packets are returned after
+Ready processing. The filtered sink also leaves a packet in the returned
+batch when an earlier packet to the same destination is already queued there.
 
 Every packet that depends on the Ready being durable is still returned by
 `process_ready` after the sync: every packet a non-leader produces, and every
