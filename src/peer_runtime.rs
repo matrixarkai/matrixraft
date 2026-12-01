@@ -4890,14 +4890,14 @@ impl DurablePeer {
                     "file checkpoint requires streaming restore callback",
                 ));
             }
-            let mut bytes = Vec::new();
-            reader
-                .take(length)
-                .read_to_end(&mut bytes)
-                .map_err(storage_error)?;
-            if bytes.len() as u64 != length {
-                return Err(storage_error("checkpoint payload truncated during restore"));
-            }
+            let mut bytes = vec![0; length as usize];
+            reader.read_exact(&mut bytes).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    storage_error("checkpoint payload truncated during restore")
+                } else {
+                    storage_error(error)
+                }
+            })?;
             restore(id, &bytes)
         })
     }
