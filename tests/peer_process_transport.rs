@@ -117,6 +117,8 @@ struct Reply {
     direct_traffic: Option<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     read_quorum_us: Option<u128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transfer_observed_us: Option<u128>,
     packets: Vec<(u64, Vec<u8>)>,
     applied: Vec<Vec<u8>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -551,6 +553,10 @@ fn peer_transport_child() {
             };
             let write = direct_count != 0;
             let direct_read = matches!(&request, Request::DirectReads(_));
+            let transfer_target = match &request {
+                Request::TransferLeader(target) => Some(*target),
+                _ => None,
+            };
             let direct = write
                 || direct_read
                 || matches!(&request, Request::DirectTick | Request::TransferLeader(_));
@@ -696,12 +702,18 @@ fn peer_transport_child() {
             let ready_finished = direct.then(Instant::now);
             let mut post_ready_us = 0;
             let mut read_quorum_us = None;
+            let mut transfer_observed_us = None;
             let direct_traffic = direct.then(|| {
                 assert!(!write || binary, "direct writes require two binary replies");
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
                 let mut traffic = ReplicationTraffic::default();
                 let mut acknowledged = !write;
                 loop {
+                    if transfer_observed_us.is_none()
+                        && transfer_target.is_some_and(|target| peer.leader_id() == Some(target))
+                    {
+                        transfer_observed_us = Some(ready_started.unwrap().elapsed().as_micros());
+                    }
                     if direct_read
                         && read_quorum_us.is_none()
                         && peer.poll_read(*reads.last().unwrap()).unwrap()
@@ -808,6 +820,7 @@ fn peer_transport_child() {
                     reads,
                     direct_traffic,
                     read_quorum_us,
+                    transfer_observed_us,
                     packets,
                     applied: if let Some(range) = inspect_range {
                         applied[range].to_vec()
@@ -971,6 +984,7 @@ impl Voter {
                         reads: Vec::new(),
                         direct_traffic: None,
                         read_quorum_us: None,
+                        transfer_observed_us: None,
                         packets: reply
                             .packets
                             .into_iter()
@@ -2514,6 +2528,7 @@ fn five_voter_leader_transfer_measurements() {
         let target = (leader + 1) % voters.len();
         let started = Instant::now();
         let handoff = voters[leader].request(Request::TransferLeader((target + 1) as u64));
+        let exchange = started.elapsed();
         assert!(handoff.packets.is_empty());
         let (packets, bytes) = handoff.direct_traffic.unwrap();
         transfer_packets += packets;
@@ -2525,9 +2540,15 @@ fn five_voter_leader_transfer_measurements() {
                 voter.connection.borrow_mut().take();
             }
         }
-        let before_probe = started.elapsed();
+        voters[target].with_connection(|_| ());
+        let turnover = started.elapsed() - exchange;
         let (acknowledgment, _) = voters[target].direct_write(&probe, false);
-        transfers.push(before_probe + acknowledgment.client_time);
+        transfers.push((
+            exchange,
+            turnover,
+            acknowledgment.client_time,
+            handoff.transfer_observed_us.unwrap(),
+        ));
         voters[target].request(Request::CloseDirectPeers);
         assert!(voters[leader].try_direct_write(&probe, false).is_none());
         expected.extend(probe);
@@ -2540,11 +2561,18 @@ fn five_voter_leader_transfer_measurements() {
     for voter in start() {
         assert_application_history(&voter, &expected);
     }
-    transfers.sort_unstable();
+    transfers.sort_unstable_by_key(|(exchange, turnover, write, _)| *exchange + *turnover + *write);
+    let (exchange, turnover, write, observed) = transfers[(transfers.len() * 99).div_ceil(100) - 1];
     println!(
         "transfers={} verified_writes={} transfer_p99_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes}",
         transfers.len(),
         expected.len(),
-        transfers[(transfers.len() * 99).div_ceil(100) - 1].as_micros()
+        (exchange + turnover + write).as_micros()
+    );
+    println!(
+        "transfer_tail_exchange_us={} target_observed_us={observed} connection_turnover_us={} first_write_ack_us={}",
+        exchange.as_micros(),
+        turnover.as_micros(),
+        write.as_micros()
     );
 }
