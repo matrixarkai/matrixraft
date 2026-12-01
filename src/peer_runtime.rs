@@ -2939,6 +2939,7 @@ pub struct DurablePeer {
     append_reorder: append_reorder::Queue,
     automatic_learners: BTreeSet<u64>,
     roles: Option<Box<membership_roles::History>>,
+    append_batch_limit: usize,
     uncommitted_limit: u64,
     incoming_promotions: Option<(LogId, Vec<u8>)>,
     apply_pipeline: Option<apply_pipeline::Pipeline>,
@@ -3294,6 +3295,7 @@ impl DurablePeer {
             append_reorder: append_reorder::Queue::new(tuning.append_reorder),
             automatic_learners: policy.promotions,
             roles: policy.roles,
+            append_batch_limit: tuning.max_size_per_msg as usize,
             uncommitted_limit: tuning.max_uncommitted_size,
             incoming_promotions: None,
             apply_pipeline: tuning
@@ -3919,9 +3921,35 @@ impl DurablePeer {
             return Err(invalid("peer proposal must contain 1..4 MiB"));
         }
         let before = self.raw.raft.raft_log.last_index();
-        self.raw
-            .propose(options.context(), payload)
-            .map_err(invalid)?;
+        let context = options.context();
+        let raft = &mut self.raw.raft;
+        // The core merges into the first queued append for each destination.
+        // Only enable this for a proposal that extends every queued append by
+        // one entry. Reserve room for its entry metadata and a larger commit
+        // index in addition to the payload and context.
+        let added_bytes = payload.len() + context.len() + 64;
+        let batch = !raft.msgs.is_empty()
+            && raft.msgs.iter().all(|message| {
+                message.get_msg_type() == MessageType::MsgAppend
+                    && message.term == raft.term
+                    && message
+                        .entries
+                        .last()
+                        .is_some_and(|entry| entry.index == before)
+                    && raft
+                        .prs()
+                        .get(message.to)
+                        .is_some_and(|progress| progress.next_idx.checked_sub(1) == Some(before))
+                    && message.encoded_len() + added_bytes <= self.append_batch_limit
+            });
+        if batch {
+            raft.set_batch_append(true);
+        }
+        let result = self.raw.propose(context, payload);
+        if batch {
+            self.raw.raft.set_batch_append(false);
+        }
+        result.map_err(invalid)?;
         let index = self.raw.raft.raft_log.last_index();
         if index == before {
             return Err(invalid("peer proposal was not admitted"));
@@ -8054,6 +8082,40 @@ mod tests {
             ..Default::default()
         };
         peer.step(&encode_packet(1, &ack).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn independent_proposals_share_only_appends_that_fit_the_byte_budget() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut peer = elected_leader(directory.path().join("peer.wal"));
+        let elected_at = peer.raw.raft.raft_log.last_index();
+        for follower in [2, 3] {
+            acknowledge(&mut peer, follower, elected_at);
+        }
+        peer.process_ready(|_, _| Ok(())).unwrap();
+
+        let payload = vec![7; 400 * 1024];
+        for _ in 0..3 {
+            peer.propose(payload.clone()).unwrap();
+        }
+        for follower in [2, 3] {
+            let appends: Vec<_> = peer
+                .raw
+                .raft
+                .msgs
+                .iter()
+                .filter(|message| message.to == follower)
+                .collect();
+            assert_eq!(appends.len(), 2);
+            assert_eq!(appends[0].entries.len(), 2);
+            assert_eq!(appends[1].entries.len(), 1);
+            assert_eq!(appends[1].index, elected_at + 2);
+            assert!(appends
+                .iter()
+                .all(|message| message.encoded_len() <= peer.append_batch_limit));
+        }
+        peer.process_ready(|_, _| Ok(())).unwrap();
     }
 
     #[test]
