@@ -2509,11 +2509,20 @@ fn five_voter_leader_transfer_measurements() {
     };
     let voters = start();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
+    let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
+    let mut wal_before = 0;
+    for voter in &voters {
+        wal_before += voter.request(Request::Inspect).logical_wal_bytes.unwrap();
+        if measure_allocations {
+            voter.request(Request::StartProcessAllocations);
+        }
+    }
     let mut leader = 0;
     let mut expected = Vec::new();
     let mut transfers = Vec::new();
     let mut transfer_packets = 0;
     let mut transfer_bytes = 0;
+    report_benchmark_boundary("workload", "start");
     for round in 0..32 {
         for (index, voter) in voters.iter().enumerate() {
             if index != leader {
@@ -2554,7 +2563,19 @@ fn five_voter_leader_transfer_measurements() {
         expected.extend(probe);
         leader = target;
     }
+    report_benchmark_boundary("workload", "end");
+    let mut totals = PeerAllocations::default();
+    let mut wal_after = 0;
     for voter in &voters {
+        if measure_allocations {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            totals.calls += sample.calls;
+            totals.requested_bytes += sample.requested_bytes;
+        }
+        wal_after += voter.request(Request::Inspect).logical_wal_bytes.unwrap();
         assert_application_history(voter, &expected);
     }
     drop(voters);
@@ -2575,4 +2596,11 @@ fn five_voter_leader_transfer_measurements() {
         turnover.as_micros(),
         write.as_micros()
     );
+    println!("transfer_wal_growth_bytes={}", wal_after - wal_before);
+    if measure_allocations {
+        println!(
+            "transfer_allocation_calls={} transfer_allocation_bytes={}",
+            totals.calls, totals.requested_bytes
+        );
+    }
 }
