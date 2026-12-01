@@ -1243,12 +1243,14 @@ Run `five_voter_leader_transfer_measurements` to rotate leadership between
 five live voters. Each round commits eight writes before requesting the
 handoff and measures until the first write is acknowledged by the new leader.
 The old leader drives the handoff exchange directly with its peers.
+Set `MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES=1` to pass the handoff message
+to the caught-up target and let it drive the election from its own connections.
 The benchmark verifies that the old leader rejects a post-transfer write and
 that every voter recovers the complete history after restart.
 The `transfer_tail_exchange_us` line breaks down the p99 sample into the
 handoff exchange, connection turnover, and first write acknowledgment. Its
-`target_observed_us` field measures from Ready processing until the old
-leader learns the target's leader ID.
+`target_observed_us` field measures from Ready processing until the voter
+driving the exchange sees the target's leader ID.
 The workload also reports WAL growth and, when allocation sampling is enabled,
 voter allocations across the write and transfer rounds.
 
