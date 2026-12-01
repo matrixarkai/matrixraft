@@ -100,6 +100,7 @@ enum Request {
         end: usize,
     },
     AppliedCount,
+    InspectMembership,
     CreateCheckpoint {
         compress: bool,
         file_backed: bool,
@@ -562,6 +563,7 @@ fn peer_transport_child() {
                 _ => None,
             };
             let inspect = matches!(&request, Request::Inspect) || inspect_range.is_some();
+            let inspect_membership = matches!(&request, Request::InspectMembership);
             let inspect_count = matches!(&request, Request::AppliedCount);
             let direct_count = match &request {
                 Request::DirectPropose(_) => 1,
@@ -699,7 +701,10 @@ fn peer_transport_child() {
                     peer.propose_membership(MembershipChange::AddLearnerAuto(id))
                         .unwrap();
                 }
-                Request::Inspect | Request::InspectRange { .. } | Request::AppliedCount => {}
+                Request::Inspect
+                | Request::InspectRange { .. }
+                | Request::AppliedCount
+                | Request::InspectMembership => {}
                 Request::Tick | Request::DirectTick => peer.tick().unwrap(),
                 Request::AddWitness(id) => {
                     peer.propose_membership_auto(MembershipChange::AddWitness(id))
@@ -888,18 +893,19 @@ fn peer_transport_child() {
                     applied_count: inspect_count.then_some(applied.len()),
                     snapshot_restores: inspect.then_some(snapshot_restores),
                     checkpoint_bytes,
-                    membership: (inspect && (roles || learner_bootstrap)).then(|| {
-                        let membership = peer.membership();
-                        ProcessMembership {
-                            voters: membership.voters,
-                            learners: membership.learners,
-                            outgoing: membership.outgoing_voters,
-                            witnesses: membership.witnesses,
-                            witness_voting: membership.witness_voting,
-                            nonvoting_witnesses: membership.nonvoting_witnesses,
-                            leader: peer.is_leader(),
-                        }
-                    }),
+                    membership: ((inspect || inspect_membership) && (roles || learner_bootstrap))
+                        .then(|| {
+                            let membership = peer.membership();
+                            ProcessMembership {
+                                voters: membership.voters,
+                                learners: membership.learners,
+                                outgoing: membership.outgoing_voters,
+                                witnesses: membership.witnesses,
+                                witness_voting: membership.witness_voting,
+                                nonvoting_witnesses: membership.nonvoting_witnesses,
+                                leader: peer.is_leader(),
+                            }
+                        }),
                 },
             );
         }
@@ -2579,7 +2585,20 @@ fn four_voter_learner_promotion_measurements() {
     let start = |id| Voter::start(root.path(), id, 4);
     let mut voters: Vec<_> = (1..=3).map(start).collect();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
-    let mut expected: Vec<_> = (0..32).map(|index| vec![index; 4096]).collect();
+    let fixture = std::env::var_os("PARITY_LEARNER_PAYLOAD_FILE").map(|path| {
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes.len(), 33 * 4096);
+        bytes
+    });
+    let payload = |index: u8| {
+        if let Some(bytes) = &fixture {
+            let start = usize::from(index) * 4096;
+            bytes[start..start + 4096].to_vec()
+        } else {
+            vec![index; 4096]
+        }
+    };
+    let mut expected: Vec<_> = (0..32).map(payload).collect();
     deliver(
         &voters,
         voters[0]
@@ -2622,14 +2641,12 @@ fn four_voter_learner_promotion_measurements() {
         let traffic = deliver(&voters, voters[0].request(Request::Tick).packets);
         catchup.packets += traffic.packets;
         catchup.encoded_bytes += traffic.encoded_bytes;
-        let reply = voters[3].request(Request::Inspect);
+        let reply = voters[3].request(Request::InspectMembership);
         let membership = reply.membership.unwrap();
         let traffic = deliver(&voters, reply.packets);
         catchup.packets += traffic.packets;
         catchup.encoded_bytes += traffic.encoded_bytes;
         if membership.voters == [1, 2, 3, 4] && membership.outgoing.is_empty() {
-            assert_eq!(reply.applied, expected);
-            assert_eq!(reply.snapshot_restores.unwrap().restores, 1);
             return true;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -2654,7 +2671,10 @@ fn four_voter_learner_promotion_measurements() {
         assert!(calls > 0 && bytes > 0);
         println!("catchup_allocation_calls={calls} catchup_allocation_requested_bytes={bytes}");
     }
-    let payload = vec![32; 4096];
+    let restored = voters[3].request(Request::Inspect);
+    assert_eq!(restored.applied, expected);
+    assert_eq!(restored.snapshot_restores.unwrap().restores, 1);
+    let payload = payload(32);
     deliver(
         &voters,
         voters[0].request(Request::Propose(payload.clone())).packets,
