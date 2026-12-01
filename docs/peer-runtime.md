@@ -1258,6 +1258,12 @@ driving the exchange sees the target's leader ID.
 The workload also reports WAL growth and, when allocation sampling is enabled,
 voter allocations across the write and transfer rounds.
 
+Set `MATRIXRAFT_BENCH_LEARNER_BOOTSTRAP=1` and run
+`four_voter_learner_promotion_measurements` to start three voters and add a
+fourth through a file-backed checkpoint. The benchmark measures catch-up and
+promotion, then verifies the four-voter configuration and applied data after
+restart.
+
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
 `BASELINE_RAFT_NATIVE_VOTER_HOSTS` to the five service hostnames or IPv4 addresses

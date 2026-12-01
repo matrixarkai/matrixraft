@@ -108,6 +108,7 @@ enum Request {
     Tick,
     DirectTick,
     AddWitness(u64),
+    AddAutomaticLearner(u64),
     ProposeCommand(Vec<u8>),
     WitnessCampaignForbidden,
     WitnessVoting(bool),
@@ -176,6 +177,7 @@ fn set_process_allocation_window(active: bool) -> PeerAllocations {
 #[derive(Serialize, Deserialize)]
 struct ProcessMembership {
     voters: Vec<u64>,
+    learners: Vec<u64>,
     outgoing: Vec<u64>,
     witnesses: Vec<u64>,
     witness_voting: bool,
@@ -451,10 +453,11 @@ fn peer_transport_child() {
         .unwrap();
     let root = Path::new(&root);
     let roles = std::env::var("MATRIXRAFT_PROCESS_TEST_ROLES").as_deref() == Ok("1");
+    let learner_bootstrap = std::env::var_os("MATRIXRAFT_BENCH_LEARNER_BOOTSTRAP").is_some();
     let options = PeerOptions {
         group_id: 31,
         node_id: id,
-        voters: (1..=if roles { 3 } else { count }).collect(),
+        voters: (1..=if roles || learner_bootstrap { 3 } else { count }).collect(),
         wal_path: root.join(format!("{id}.wal")),
     };
     let mut peer = if roles {
@@ -486,19 +489,21 @@ fn peer_transport_child() {
             .ok()
             .map(|value| value.parse().unwrap());
         let tick_ms = election_tick_millis() as usize;
-        DurablePeer::open_with_tuning(
-            options,
-            PeerTuning {
-                election_tick: 1000 / tick_ms,
-                max_pending_reads: benchmark_read_width(),
-                heartbeat_tick: 200 / tick_ms,
-                wal_preallocate_bytes,
-                wal_zero_fill_bytes,
-                compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
-                    .is_some(),
-                ..Default::default()
-            },
-        )
+        let tuning = PeerTuning {
+            election_tick: 1000 / tick_ms,
+            max_pending_reads: benchmark_read_width(),
+            heartbeat_tick: 200 / tick_ms,
+            wal_preallocate_bytes,
+            wal_zero_fill_bytes,
+            compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
+                .is_some(),
+            ..Default::default()
+        };
+        if learner_bootstrap {
+            DurablePeer::open_with_membership_and_tuning(options, (1..=count).collect(), tuning)
+        } else {
+            DurablePeer::open_with_tuning(options, tuning)
+        }
     }
     .unwrap();
     let bind = std::env::var("MATRIXRAFT_PROCESS_TEST_BIND")
@@ -690,6 +695,10 @@ fn peer_transport_child() {
                         peer.checkpoint(payload).unwrap();
                     }
                 }
+                Request::AddAutomaticLearner(id) => {
+                    peer.propose_membership(MembershipChange::AddLearnerAuto(id))
+                        .unwrap();
+                }
                 Request::Inspect | Request::InspectRange { .. } | Request::AppliedCount => {}
                 Request::Tick | Request::DirectTick => peer.tick().unwrap(),
                 Request::AddWitness(id) => {
@@ -879,10 +888,11 @@ fn peer_transport_child() {
                     applied_count: inspect_count.then_some(applied.len()),
                     snapshot_restores: inspect.then_some(snapshot_restores),
                     checkpoint_bytes,
-                    membership: (inspect && roles).then(|| {
+                    membership: (inspect && (roles || learner_bootstrap)).then(|| {
                         let membership = peer.membership();
                         ProcessMembership {
                             voters: membership.voters,
+                            learners: membership.learners,
                             outgoing: membership.outgoing_voters,
                             witnesses: membership.witnesses,
                             witness_voting: membership.witness_voting,
@@ -2559,6 +2569,76 @@ fn benchmark_read_width() -> usize {
             .filter(|width| matches!(width, 1 | 16))
             .expect("MATRIXRAFT_BENCH_READ_SET_WIDTH must be 1 or 16")
     })
+}
+
+#[test]
+#[ignore = "run explicitly to verify learner onboarding over TCP"]
+fn four_voter_learner_promotion_measurements() {
+    assert!(std::env::var_os("MATRIXRAFT_BENCH_LEARNER_BOOTSTRAP").is_some());
+    let root = tempfile::tempdir().unwrap();
+    let start = |id| Voter::start(root.path(), id, 4);
+    let mut voters: Vec<_> = (1..=3).map(start).collect();
+    deliver(&voters, voters[0].request(Request::Campaign).packets);
+    let mut expected: Vec<_> = (0..32).map(|index| vec![index; 4096]).collect();
+    deliver(
+        &voters,
+        voters[0]
+            .request(Request::ProposeGroup(expected.clone()))
+            .packets,
+    );
+    deliver_excluding(
+        &voters,
+        voters[0].request(Request::AddAutomaticLearner(4)).packets,
+        Some(4),
+    );
+    let membership = voters[0].request(Request::Inspect).membership.unwrap();
+    assert_eq!(membership.voters, vec![1, 2, 3]);
+    assert_eq!(membership.learners, vec![4]);
+    let checkpoint = voters[0].request(Request::CreateCheckpoint {
+        compress: false,
+        file_backed: true,
+    });
+    deliver_excluding(&voters, checkpoint.packets, Some(4));
+    voters.push(start(4));
+    let started = Instant::now();
+    let mut catchup = ReplicationTraffic::default();
+    let promoted = (0..100).any(|_| {
+        let traffic = deliver(&voters, voters[0].request(Request::Tick).packets);
+        catchup.packets += traffic.packets;
+        catchup.encoded_bytes += traffic.encoded_bytes;
+        let reply = voters[3].request(Request::Inspect);
+        let membership = reply.membership.unwrap();
+        let traffic = deliver(&voters, reply.packets);
+        catchup.packets += traffic.packets;
+        catchup.encoded_bytes += traffic.encoded_bytes;
+        if membership.voters == [1, 2, 3, 4] && membership.outgoing.is_empty() {
+            assert_eq!(reply.applied, expected);
+            assert_eq!(reply.snapshot_restores.unwrap().restores, 1);
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        false
+    });
+    assert!(promoted, "the recovered learner must become a voter");
+    let promotion_us = started.elapsed().as_micros();
+    let payload = vec![32; 4096];
+    deliver(
+        &voters,
+        voters[0].request(Request::Propose(payload.clone())).packets,
+    );
+    expected.push(payload);
+    drop(voters);
+    for voter in (1..=4).map(start) {
+        let reply = voter.request(Request::Inspect);
+        let membership = reply.membership.unwrap();
+        assert_eq!(membership.voters, vec![1, 2, 3, 4]);
+        assert!(membership.learners.is_empty() && membership.outgoing.is_empty());
+        assert_eq!(reply.applied, expected);
+    }
+    println!(
+        "promotion_us={promotion_us} catchup_raft_packets={} catchup_raft_bytes={} verified_writes={}",
+        catchup.packets, catchup.encoded_bytes, expected.len()
+    );
 }
 
 #[test]
