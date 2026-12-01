@@ -1239,6 +1239,12 @@ until every read in the set is confirmed, before the remaining replies drain.
 The `read_client_p99_us` line measures the client round trip to that confirmation.
 The controller drains each exchange before submitting the next set.
 
+Run `five_voter_leader_transfer_measurements` to rotate leadership between
+five live voters. Each round commits eight writes before requesting the
+handoff and measures until the first write is acknowledged by the new leader.
+The benchmark verifies that the old leader rejects a post-transfer write and
+that every voter recovers the complete history after restart.
+
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
 `BASELINE_RAFT_NATIVE_VOTER_HOSTS` to the five service hostnames or IPv4 addresses
