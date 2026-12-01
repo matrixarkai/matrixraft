@@ -3,6 +3,8 @@
 use super::*;
 use std::collections::VecDeque;
 
+const READY_CACHE_EVICTION_LIMIT: usize = 256;
+
 #[derive(Default)]
 struct State {
     sizes: VecDeque<(u64, u64)>,
@@ -155,6 +157,24 @@ impl PeerStorage {
         length: u64,
         replaced: bool,
     ) -> Result<(), RaftError> {
+        self.refresh_cache_with_limit(options, length, replaced, usize::MAX)
+    }
+
+    pub(super) fn refresh_ready_cache(
+        &self,
+        options: &PeerOptions,
+        length: u64,
+    ) -> Result<(), RaftError> {
+        self.refresh_cache_with_limit(options, length, false, READY_CACHE_EVICTION_LIMIT)
+    }
+
+    fn refresh_cache_with_limit(
+        &self,
+        options: &PeerOptions,
+        length: u64,
+        replaced: bool,
+        max_evictions: usize,
+    ) -> Result<(), RaftError> {
         if replaced {
             // The journal file was replaced. Readers captured earlier keep reading the old file, so
             // they keep its index; everything from here on gets a fresh one.
@@ -174,11 +194,13 @@ impl PeerStorage {
         let target = configured.target;
         let mut state = configured.state.lock().unwrap();
         state.admitted = 0;
-        let mut evicted = false;
+        let mut evicted = 0;
         if state.bytes > target {
             // Amortize prefix moves with a low watermark. Keep a committed
-            // anchor and the entire uncommitted suffix resident.
-            while state.bytes > target / 2
+            // anchor and the entire uncommitted suffix resident. Limit how many
+            // entries a normal Ready must release before subsequent work can run.
+            while evicted < max_evictions
+                && state.bytes > target / 2
                 && state.sizes.len() > 1
                 && state
                     .sizes
@@ -187,10 +209,10 @@ impl PeerStorage {
             {
                 let (_, bytes) = state.sizes.pop_front().unwrap();
                 state.bytes -= bytes;
-                evicted = true;
+                evicted += 1;
             }
         }
-        let cut = evicted.then(|| state.sizes.front().unwrap().0);
+        let cut = (evicted != 0).then(|| state.sizes.front().unwrap().0);
         if cut.unwrap_or(cached_first) <= first {
             state.reader = None;
         } else if replaced || state.reader.is_none() {
@@ -328,6 +350,34 @@ mod tests {
         assert_eq!(replay, values);
         assert_eq!(peer.applied_index(), last);
     }
+
+    #[test]
+    fn ready_evicts_a_bounded_prefix_across_sustained_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let target = 128 * 1024;
+        let mut peer = DurablePeer::open_with_tuning(options(root.path()), tuning(target)).unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+
+        let mut evictions = 0;
+        for _ in 0..2_048 {
+            let before = peer.store.memory.first_index().unwrap();
+            peer.propose(vec![42; 64]).unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            let evicted = peer.store.memory.first_index().unwrap() - before;
+            assert!(evicted <= READY_CACHE_EVICTION_LIMIT as u64);
+            assert!(resident_bytes(&peer) <= target);
+            evictions += usize::from(evicted == READY_CACHE_EVICTION_LIMIT as u64);
+        }
+
+        assert!(evictions > 1);
+        let last = peer.commit_index();
+        assert_eq!(peer.store.first_index().unwrap(), 1);
+        assert_eq!(peer.store.term(1).unwrap(), peer.store.term(last).unwrap());
+        let entries = peer.store.entries_sync(1, last + 1, None).unwrap();
+        assert_eq!(entries.len() as u64, last);
+    }
+
     #[test]
     fn an_oversized_committed_anchor_does_not_prevent_future_writes() {
         let root = tempfile::tempdir().unwrap();

@@ -5310,7 +5310,7 @@ impl DurablePeer {
             self.command_commit_synced = self.command_commit_synced.max(commit);
         }
         self.store
-            .refresh_cache(&self.options, self.journal.length, false)
+            .refresh_ready_cache(&self.options, self.journal.length)
     }
 
     async fn sync_ready_wal(&mut self, barrier: Option<ReadyBarrier<'_>>) -> Result<(), RaftError> {
