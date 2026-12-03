@@ -35,6 +35,73 @@ struct MembershipPacket {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn leases_wait_for_stable_membership_and_ignore_grants_from_the_old_set() {
+    use std::time::Duration;
+
+    let mut cluster = Cluster::new();
+    let hold = Duration::from_secs(1);
+    let requests = cluster
+        .peers
+        .get_mut(&1)
+        .unwrap()
+        .begin_read_lease(hold)
+        .unwrap();
+    let old_request = requests
+        .into_iter()
+        .find(|request| request.to == 3)
+        .unwrap();
+    let old_voter = cluster.peers.get_mut(&3).unwrap();
+    old_voter.step_owned(old_request.bytes).unwrap();
+    let old_reply = old_voter
+        .process_ready(|_, _| Ok(()))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let leader = cluster.peers.get_mut(&1).unwrap();
+    leader.step(&old_reply.bytes).unwrap();
+    assert!(leader.read_lease_position().unwrap().is_some());
+    assert!(leader
+        .propose_membership(MembershipChange::Remove(3))
+        .is_err());
+    assert!(leader
+        .propose_membership_auto(MembershipChange::Remove(3))
+        .is_err());
+
+    std::thread::sleep(hold);
+    assert!(cluster.peers[&1].read_lease_position().unwrap().is_none());
+    cluster.change(1, MembershipChange::Remove(3));
+    assert_eq!(
+        cluster.peers[&1].membership().outgoing_voters,
+        vec![1, 2, 3]
+    );
+    assert!(cluster
+        .peers
+        .get_mut(&1)
+        .unwrap()
+        .begin_read_lease(hold)
+        .is_err());
+    cluster.change(1, MembershipChange::LeaveJoint);
+    assert_eq!(cluster.peers[&1].membership().voters, vec![1, 2]);
+
+    let leader = cluster.peers.get_mut(&1).unwrap();
+    let mut requests = leader.begin_read_lease(hold).unwrap();
+    assert_eq!(requests.len(), 1);
+    leader.step_owned(old_reply.bytes).unwrap();
+    assert!(leader.read_lease_position().unwrap().is_none());
+    let request = requests.pop().unwrap();
+    assert_eq!(request.to, 2);
+    cluster
+        .peers
+        .get_mut(&2)
+        .unwrap()
+        .step_owned(request.bytes)
+        .unwrap();
+    cluster.pump();
+    assert!(cluster.peers[&1].read_lease_position().unwrap().is_some());
+}
+
+#[test]
 fn flushed_automatic_joint_membership_finishes_after_all_peers_restart() {
     let mut c = Cluster::new();
     c.add_caught_up_learner();

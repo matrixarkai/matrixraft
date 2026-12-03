@@ -81,6 +81,8 @@ enum Request {
         probe: Option<Vec<u8>>,
     },
     BeginReads(usize),
+    BeginReadLease,
+    ReadLease,
     DirectReads(usize),
     PollReads(Vec<u64>),
     Propose(Vec<u8>),
@@ -667,11 +669,29 @@ fn peer_transport_child() {
             let mut checkpoint_bytes = None;
             let mut reads = Vec::new();
             let mut handoff_probe = None;
+            let mut lease_requests = Vec::new();
             match request {
                 Request::Campaign => peer.campaign().unwrap(),
                 Request::TransferLeader { target, .. } => peer.transfer_leadership(target).unwrap(),
                 Request::BeginReads(count) | Request::DirectReads(count) => {
                     reads.extend((0..count).map(|_| peer.begin_read().unwrap()));
+                }
+                Request::BeginReadLease => {
+                    lease_requests = peer
+                        .begin_read_lease(Duration::from_secs(1))
+                        .unwrap()
+                        .into_iter()
+                        .map(|packet| (packet.to, packet.bytes))
+                        .collect();
+                }
+                Request::ReadLease => {
+                    let value = peer
+                        .read_lease_position()
+                        .unwrap()
+                        .and_then(|_| applied.last())
+                        .map_or(&[][..], Vec::as_slice);
+                    send_frame(&mut stream, None, value);
+                    continue;
                 }
                 Request::PollReads(tokens) => {
                     reads.extend(
@@ -792,6 +812,7 @@ fn peer_transport_child() {
             };
             let ready_started = direct.then(Instant::now);
             let mut packets = collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+            packets.extend(lease_requests);
             let ready_finished = direct.then(Instant::now);
             let mut post_ready_us = 0;
             let mut read_quorum_us = None;
@@ -2590,6 +2611,84 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
             assert!(grouped_allocations.requested_bytes <= receive_allocations.requested_bytes);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run explicitly to measure three-voter lease reads"]
+fn three_voter_read_lease_measurements() {
+    const VALUE: &[u8] = b"committed-value";
+    const READS: usize = 512;
+    let directory = tempfile::tempdir().unwrap();
+    let voters: Vec<_> = (1..=3)
+        .map(|id| Voter::start(directory.path(), id, 3))
+        .collect();
+    let leader = &voters[0];
+    deliver(&voters, leader.request(Request::Campaign).packets);
+    deliver(
+        &voters,
+        leader.request(Request::Propose(VALUE.to_vec())).packets,
+    );
+    let wal_sizes = || {
+        voters
+            .iter()
+            .map(|voter| voter.request(Request::Inspect).logical_wal_bytes.unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = wal_sizes();
+    let read = || {
+        leader.with_connection(|stream| {
+            send(stream, &Request::ReadLease);
+            receive_frame(stream).unwrap()
+        })
+    };
+    assert!(read().is_empty());
+    let acquisition = Instant::now();
+    let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
+    assert_eq!(read(), VALUE);
+    let acquisition_us = acquisition.elapsed().as_micros();
+
+    let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
+    if measure_allocations {
+        for voter in &voters {
+            voter.request(Request::StartProcessAllocations);
+        }
+    }
+    let mut timings = Vec::with_capacity(READS);
+    report_benchmark_boundary("workload", "start");
+    for _ in 0..READS {
+        let start = Instant::now();
+        let value = read();
+        timings.push(start.elapsed());
+        assert_eq!(value, VALUE);
+    }
+    report_benchmark_boundary("workload", "end");
+    if measure_allocations {
+        let mut totals = PeerAllocations::default();
+        for voter in &voters {
+            let sample = voter
+                .request(Request::StopProcessAllocations)
+                .allocations
+                .unwrap();
+            totals.calls += sample.calls;
+            totals.requested_bytes += sample.requested_bytes;
+        }
+        println!(
+            "read_allocation_calls={} read_allocation_bytes={}",
+            totals.calls, totals.requested_bytes
+        );
+    }
+    assert_eq!(wal_sizes(), before);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(read().is_empty(), "an expired lease must not serve reads");
+    timings.sort_unstable();
+    println!(
+        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0",
+        timings[(READS - 1) / 2].as_micros(),
+        timings[(READS * 99).div_ceil(100) - 1].as_micros(),
+        traffic.packets,
+        traffic.encoded_bytes,
+    );
 }
 
 #[test]

@@ -298,6 +298,11 @@ impl DurablePeer {
         if !self.is_leader() {
             return Err(RaftError::NotLeader(self.node_id()));
         }
+        if self.read_lease_fence.blocks_membership_change() {
+            return Err(invalid(
+                "membership change waits for the read lease grant to expire",
+            ));
+        }
         if self.store.cache.enabled()
             && self
                 .store
@@ -447,6 +452,7 @@ impl DurablePeer {
         })
     }
     pub(super) fn apply_committed_membership(&mut self, entry: &Entry) -> Result<(), RaftError> {
+        self.read_lease_fence.invalidate_acquisition();
         let change = decode_change_for(entry, &self.store.permitted, &self.store.witness_identity)?;
         let mut roles = self.roles.clone();
         if let Some(history) = &mut roles {
@@ -493,6 +499,7 @@ impl DurablePeer {
 
     pub(super) fn automatic_promotion_candidate(&self) -> Option<u64> {
         if self.automatic_learners.is_empty()
+            || self.read_lease_fence.blocks_membership_change()
             || !self.is_leader()
             || self.recovering_membership
             || self.consensus_work_ready()

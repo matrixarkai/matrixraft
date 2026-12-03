@@ -52,6 +52,8 @@ mod flushed_membership;
 pub use commands::PeerProposalOptions;
 #[path = "peer_read_deadlines.rs"]
 mod read_deadlines;
+#[path = "peer_read_lease_fence.rs"]
+mod read_lease_fence;
 #[path = "peer_replica_retention.rs"]
 mod replica_retention;
 #[path = "peer_startup_hold.rs"]
@@ -2958,6 +2960,7 @@ pub struct DurablePeer {
     incoming_promotions: Option<(LogId, Vec<u8>)>,
     apply_pipeline: Option<apply_pipeline::Pipeline>,
     startup_hold: startup_hold::Hold,
+    read_lease_fence: read_lease_fence::Fence,
     proposal_receipts: Option<Box<proposal_receipts::Tracker>>,
     campaign_receipts: Option<Box<campaign_receipts::Tracker>>,
     replica_contacts: Option<Box<replica_retention::Window>>,
@@ -3197,6 +3200,7 @@ impl DurablePeer {
             snapshot_wanted: Default::default(),
         };
         let mut journal = Journal::open(&options, &store, tuning.wal_zero_fill_bytes.unwrap_or(0))?;
+        let read_lease_fence = read_lease_fence::Fence::recover(&options.wal_path)?;
         journal.reserve_chunk = tuning.wal_preallocate_bytes.unwrap_or(0);
         let checkpoint = store.checkpoint.lock().unwrap().clone();
         let mut policy = membership_roles::decode(
@@ -3317,6 +3321,7 @@ impl DurablePeer {
                 .max_inflight_apply_tasks
                 .map(|capacity| apply_pipeline::Pipeline::new(capacity, config.applied)),
             startup_hold: startup_hold::Hold::new(tuning.startup_election_delay)?,
+            read_lease_fence,
             witness_commit: witness::CommitPolicy::from_witnesses(witnesses),
         };
         peer.settle_witness_commit();
@@ -3616,7 +3621,7 @@ impl DurablePeer {
             && self.automatic_elections
             && self.required_application_checkpoint().is_none()
             && self.startup_hold.active();
-        if startup_held {
+        if startup_held || (!self.is_leader() && self.read_lease_fence.active()?) {
             self.raw.raft.election_elapsed = self
                 .raw
                 .raft
@@ -3716,6 +3721,9 @@ impl DurablePeer {
             ));
         }
         self.membership_recovered()?;
+        if !self.is_leader() && self.read_lease_fence.active()? {
+            return Err(invalid("campaign is inhibited by the read lease fence"));
+        }
         if !self.is_leader() && self.startup_hold.active() {
             return Err(invalid("ordinary campaign is inhibited during startup"));
         }
@@ -3740,6 +3748,11 @@ impl DurablePeer {
         self.membership_recovered()?;
         if self.is_leader() {
             return Ok(());
+        }
+        if self.read_lease_fence.active()? {
+            return Err(invalid(
+                "forced campaign is inhibited by the read lease fence",
+            ));
         }
         if !self.raw.raft.promotable() {
             return Err(invalid("local peer is not a committed voter"));
@@ -4493,6 +4506,9 @@ impl DurablePeer {
             return Err(invalid("peer packet exceeds size limit"));
         }
         let (version, group, original_message) = self.decode_witness_input(bytes)?;
+        if version == read_lease_fence::PACKET_VERSION && group == self.options.group_id {
+            return self.step_read_lease(original_message);
+        }
         if !matches!(version, 1..=7) || group != self.options.group_id {
             return Err(invalid("peer packet identity or encoding mismatch"));
         }
@@ -4819,7 +4835,14 @@ impl DurablePeer {
                     message.context.clone(),
                 )
             });
-        if self.suppress_startup_vote(&message) {
+        if (matches!(
+            kind,
+            MessageType::MsgRequestVote
+                | MessageType::MsgRequestPreVote
+                | MessageType::MsgTimeoutNow
+        ) && self.read_lease_fence.active()?)
+            || self.suppress_startup_vote(&message)
+        {
             return self.store.cache.check();
         }
         self.retire_application_snapshot_request(&message);
@@ -4915,6 +4938,7 @@ impl DurablePeer {
                     .as_ref()
                     .is_none_or(|pipeline| !pipeline.active()))
                 || self.raw.has_ready()
+                || self.read_lease_fence.has_reply()
                 || (!self.deferred_reads.is_empty()
                     && self.is_leader()
                     && self.raw.raft.commit_to_current_term())
@@ -5423,6 +5447,9 @@ impl DurablePeer {
     ) -> Result<Vec<PeerPacket>, RaftError> {
         self.expire_read_deadlines()?;
         let mut output = Vec::new();
+        if self.drain_through.is_none() {
+            output.extend(self.read_lease_fence.take_reply());
+        }
         let mut deferred = false;
         let mut applied_batch = false;
         let mut restore_attempted = false;
