@@ -3796,6 +3796,7 @@ impl DurablePeer {
             ));
         }
         self.raw.report_unreachable(target);
+        self.stream.retry_failed_delivery(target);
         Ok(())
     }
 
@@ -4940,7 +4941,12 @@ impl DurablePeer {
     /// in-flight host reads and checkpoint transfers, which still need completion polling.
     /// Expired append windows are Ready; fresh ones wait for a prefix or timer polling.
     pub fn has_ready(&self) -> bool {
-        self.consensus_work_ready() || self.automatic_promotion_candidate().is_some()
+        self.consensus_work_ready()
+            || self.automatic_promotion_candidate().is_some()
+            || (!self.failed
+                && !self.stopped
+                && self.drain_through.is_none()
+                && self.stream.has_send_ready())
     }
     fn consensus_work_ready(&self) -> bool {
         !self.failed

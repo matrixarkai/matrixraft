@@ -793,6 +793,26 @@ impl Stream {
             self.ack = None;
         }
     }
+    pub(super) fn has_send_ready(&self) -> bool {
+        self.sending
+            .values()
+            .any(|sending| sending.ready && !sending.locally_deferred)
+    }
+
+    pub(super) fn retry_failed_delivery(&mut self, target: u64) {
+        if let Some(sending) = self
+            .sending
+            .get_mut(&target)
+            .filter(|sending| !sending.ready)
+        {
+            // Keep the acknowledged prefix and the idle expiry. A local
+            // delivery failure is not evidence of receiver progress.
+            sending.ready = true;
+            sending.probe_ready = true;
+            sending.ticks = 0;
+        }
+    }
+
     pub(super) fn acknowledge(&mut self, part: &Fragment) -> bool {
         if !part.ack || !part.data.is_empty() {
             return false;
@@ -1323,6 +1343,34 @@ mod tests {
             assert_eq!(shared.lock().unwrap().available_bytes(), 0);
         }
         assert_eq!(order, vec![2, 3, 4, 2, 3, 4]);
+    }
+
+    #[test]
+    fn reported_delivery_failure_retries_the_current_fragment_before_the_next_tick() {
+        let mut sender = Stream::default();
+        let mut receiver = Stream::default();
+        sender.start(message()).unwrap();
+        receiver.receive(fragment(&mut sender), &[1, 2, 3]).unwrap();
+        sender.acknowledge(&fragment(&mut receiver));
+
+        let lost = fragment(&mut sender);
+        assert_eq!(lost.offset, SNAPSHOT_FRAGMENT_BYTES as u64);
+        assert!(!sender.has_send_ready());
+        sender.retry_failed_delivery(3);
+        assert!(!sender.has_send_ready());
+        sender.retry_failed_delivery(2);
+        assert!(sender.has_send_ready());
+        let retry = fragment(&mut sender);
+        assert_eq!(retry, lost);
+        assert!(!sender.has_send_ready());
+
+        sender.sending.get_mut(&2).unwrap().idle = 99;
+        sender.retry_failed_delivery(2);
+        sender.tick(4, true);
+        assert!(
+            sender.sending.is_empty(),
+            "delivery failure must not refresh idle expiry"
+        );
     }
 
     #[test]
