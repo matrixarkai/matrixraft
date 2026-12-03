@@ -4427,7 +4427,6 @@ impl DurablePeer {
             return Err(invalid("peer packet identity or encoding mismatch"));
         }
         if matches!(version, 2 | 3 | 5 | 6) {
-            let mut validation = Vec::with_capacity(original_message.len());
             let part = snapshot_stream::Fragment::decode(original_message).map_err(invalid)?;
             if part.file_backed != matches!(version, 3 | 6)
                 || part.promotion_policy != (version >= 5)
@@ -4442,9 +4441,7 @@ impl DurablePeer {
             if !part.ack && self.witness_node(part.from) {
                 return Err(invalid("a witness cannot send checkpoint data"));
             }
-            validation.clear();
-            part.encode(&mut validation).map_err(invalid)?;
-            if validation != original_message {
+            if !part.matches_canonical_encoding(original_message) {
                 return Err(invalid("noncanonical checkpoint fragment"));
             }
             if part.ack {
@@ -4465,11 +4462,7 @@ impl DurablePeer {
             }
             let from = part.from;
             let term = part.term;
-            // Validation is complete; reuse its buffer for duplicate-file reads.
-            if let Some(message) =
-                self.stream
-                    .receive_with_scratch(part, &self.options.voters, &mut validation)?
-            {
+            if let Some(message) = self.stream.receive(part, &self.options.voters)? {
                 self.accept_received_checkpoint(message)?;
             } else {
                 // Keep the recognized sender's term and election timer current

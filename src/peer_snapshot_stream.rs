@@ -151,6 +151,39 @@ impl Fragment {
         self.data = data.into();
     }
 
+    pub(super) fn matches_canonical_encoding(&self, bytes: &[u8]) -> bool {
+        let mut metadata = self.clone();
+        metadata.data = Default::default();
+        let metadata_len = metadata.encoded_len();
+        let suffix_len = 2
+            * (usize::from(self.ack)
+                + usize::from(self.file_backed)
+                + usize::from(self.promotion_policy));
+        let prefix_len = metadata_len - suffix_len;
+        let mut encoded = [0; 128];
+        metadata.encode(&mut encoded.as_mut_slice()).unwrap();
+
+        let mut input = bytes;
+        let Some(rest) = input.strip_prefix(&encoded[..prefix_len]) else {
+            return false;
+        };
+        input = rest;
+        if !self.data.is_empty() {
+            let Some(rest) = input.strip_prefix(&[0x42]) else {
+                return false;
+            };
+            input = rest;
+            if take_canonical_varint(&mut input) != Some(self.data.len() as u64) {
+                return false;
+            }
+            let Some(rest) = input.strip_prefix(self.data.as_ref()) else {
+                return false;
+            };
+            input = rest;
+        }
+        input == &encoded[prefix_len..metadata_len]
+    }
+
     pub(super) fn validate(&self, options: &PeerOptions, term: u64) -> Result<(), RaftError> {
         if self.to != options.node_id
             || self.from == self.to
@@ -724,11 +757,14 @@ impl Stream {
         }
         false
     }
-    #[cfg(test)]
-    fn receive(&mut self, part: Fragment, voters: &[u64]) -> Result<Option<Message>, RaftError> {
+    pub(super) fn receive(
+        &mut self,
+        part: Fragment,
+        voters: &[u64],
+    ) -> Result<Option<Message>, RaftError> {
         self.receive_with_scratch(part, voters, &mut Vec::new())
     }
-    pub(super) fn receive_with_scratch(
+    fn receive_with_scratch(
         &mut self,
         part: Fragment,
         voters: &[u64],
@@ -1493,6 +1529,11 @@ mod tests {
                     expected_ack.ack = true;
                     assert_eq!(part.acknowledgment(part.total), expected_ack);
                     for payload in [part, expected_ack] {
+                        let encoded = payload.encode_to_vec();
+                        assert!(payload.matches_canonical_encoding(&encoded));
+                        let mut noncanonical = encoded;
+                        noncanonical.extend_from_slice(&[0x48, 0]);
+                        assert!(!payload.matches_canonical_encoding(&noncanonical));
                         let version = if file_backed { 3 } else { 2 };
                         let expected = Packet {
                             version,
