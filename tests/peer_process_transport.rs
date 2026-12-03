@@ -134,6 +134,8 @@ const READ_BENCHMARK_VALUE: [u8; 4096] = [42; 4096];
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct SnapshotRestoreSample {
+    elapsed_us: u128,
+    completed_unix_us: u128,
     restores: usize,
     writes: usize,
     allocation_requested_bytes: usize,
@@ -379,6 +381,7 @@ fn collect_ready(
             Ok(())
         },
         |_, reader, length| {
+            let started = Instant::now();
             let before = ALLOCATIONS.get();
             let restored = if std::env::var_os("PARITY_STREAM_CHECKPOINT_VALUES").is_some() {
                 restore_uncompressed_entries(reader, length)
@@ -400,6 +403,11 @@ fn collect_ready(
                 ALLOCATIONS.get().requested_bytes - before.requested_bytes;
             snapshot_restores.restores += 1;
             snapshot_restores.writes = applied.borrow().len();
+            snapshot_restores.elapsed_us += started.elapsed().as_micros();
+            snapshot_restores.completed_unix_us = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros();
             Ok(())
         },
     )
@@ -3266,8 +3274,8 @@ fn four_voter_learner_promotion_measurements() {
     let restore = restored.snapshot_restores.unwrap();
     assert_eq!(restore.restores, 1);
     println!(
-        "learner_restore_allocation_requested_bytes={}",
-        restore.allocation_requested_bytes
+        "learner_restore_allocation_requested_bytes={} learner_restore_us={} learner_restore_completed_unix_us={}",
+        restore.allocation_requested_bytes, restore.elapsed_us, restore.completed_unix_us
     );
     let payload = payload(value_count);
     deliver(
