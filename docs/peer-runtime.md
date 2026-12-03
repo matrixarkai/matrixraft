@@ -1352,10 +1352,11 @@ voter allocations across the write and transfer rounds.
 
 Set `MATRIXRAFT_BENCH_LEARNER_BOOTSTRAP=1` and run
 `four_voter_learner_promotion_measurements` to start three voters and add a
-fourth through a file-backed checkpoint. The benchmark measures catch-up and
-promotion, then verifies the four-voter configuration and applied data after
-restart. It reports the learner's application restore duration and completion
-timestamp. Compare that timestamp with the promotion timestamp only when the
+fourth through a file-backed checkpoint. Run
+`six_voter_learner_promotion_measurements` to start five voters and add a sixth
+using the same fixture. Both benchmarks measure catch-up and promotion, then
+verify the final voter configuration and applied data after restart. They report
+the learner's application restore duration and completion timestamp. Compare that timestamp with the promotion timestamp only when the
 processes share a clock. With `MATRIXRAFT_BENCH_DIRECT_LEARNER=1`, set
 `MATRIXRAFT_BENCH_EARLY_SEND=1` to dispatch peer exchanges in parallel. The
 fixture releases those connections before the next voter drives Ready. Set
