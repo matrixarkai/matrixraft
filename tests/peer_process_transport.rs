@@ -551,6 +551,9 @@ fn peer_transport_child() {
         }
     }
     .unwrap();
+    if std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some() {
+        peer.set_deferred_commit_broadcast(true);
+    }
     let bind = std::env::var("MATRIXRAFT_PROCESS_TEST_BIND")
         .ok()
         .or_else(|| configured_voter_address(id))
@@ -2093,6 +2096,13 @@ fn run_durable_batch(
         let drained = voters[0].direct_control(BINARY_DRAIN_DIRECT_REPLIES);
         traffic.packets += drained.packets;
         traffic.encoded_bytes += drained.encoded_bytes;
+        if std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some() {
+            for _ in 0..200 / election_tick_millis() {
+                let heartbeat = voters[0].direct_tick();
+                traffic.packets += heartbeat.packets;
+                traffic.encoded_bytes += heartbeat.encoded_bytes;
+            }
+        }
         report_benchmark_boundary("replication_drain", "end");
     }
     if let Some(paths) = process_counters {
