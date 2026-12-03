@@ -869,6 +869,42 @@ fn forced_campaign_bypasses_lease_inhibition_but_waits_for_received_votes() {
 }
 
 #[test]
+fn an_isolated_leader_cannot_reuse_read_confirmation_after_a_forced_election() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+
+    let confirmed = group.get_mut(&1).unwrap().begin_read().unwrap();
+    pump(&mut group, &mut applied, None);
+    assert!(group.get_mut(&1).unwrap().poll_read(confirmed).unwrap());
+
+    group.get_mut(&2).unwrap().force_campaign().unwrap();
+    pump(&mut group, &mut applied, Some(1));
+    assert!(group[&2].is_leader());
+    assert!(group[&1].is_leader(), "the partition hides the election");
+    assert!(group[&2].term() > group[&1].term());
+    group
+        .get_mut(&2)
+        .unwrap()
+        .propose(b"new term".to_vec())
+        .unwrap();
+    pump(&mut group, &mut applied, Some(1));
+    assert_eq!(applied[&2].last().unwrap().1, b"new term");
+
+    let stale = group.get_mut(&1).unwrap().begin_read().unwrap();
+    pump(&mut group, &mut applied, Some(1));
+    assert!(!group.get_mut(&1).unwrap().poll_read(stale).unwrap());
+
+    group.get_mut(&2).unwrap().begin_read().unwrap();
+    pump(&mut group, &mut applied, None);
+    assert!(!group[&1].is_leader());
+    assert!(group.get_mut(&1).unwrap().poll_read(stale).is_err());
+    assert_eq!(applied[&1], applied[&2]);
+}
+
+#[test]
 fn forced_campaign_cannot_elect_a_stale_voter() {
     let dir = Directory::new();
     let mut group = peers(&dir);
