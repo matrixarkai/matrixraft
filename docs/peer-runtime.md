@@ -1242,6 +1242,9 @@ over voter-to-voter connections during failover. The controller still
 schedules ticks and probes. In direct mode, the first tick that produces
 packets is observed after the exchange returns. With the default relay,
 the controller observes the packets before forwarding them.
+With direct election enabled, set `MATRIXRAFT_BENCH_REUSE_ELECTION_CONNECTIONS=1`
+to probe the leader reported by a tick before closing its voter connections.
+This measures a first write on existing connections.
 
 Write latency phases cover the 256 post-election writes while the stopped voter
 is offline. Set `MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` to defer standalone

@@ -243,6 +243,8 @@ struct PacketReply {
     post_ready_us: u64,
     #[prost(uint64, tag = "6")]
     ready_started_unix_us: u64,
+    #[prost(bool, tag = "7")]
+    tick_leader: bool,
 }
 
 #[derive(prost::Message)]
@@ -792,6 +794,7 @@ fn peer_transport_child() {
             };
             let write = direct_count != 0;
             let direct_read = matches!(&request, Request::DirectReads(_));
+            let direct_tick = matches!(&request, Request::DirectTick);
             let transfer_target = match &request {
                 Request::TransferLeader { target, .. } => Some(*target),
                 Request::DriveTransfer { .. } => Some(id),
@@ -1222,6 +1225,7 @@ fn peer_transport_child() {
                         .map_or(0, |(start, end)| (end - start).as_micros() as u64),
                     post_ready_us,
                     ready_started_unix_us,
+                    tick_leader: direct_tick && peer.is_leader(),
                 };
                 send_frame(&mut stream, None, &prost::Message::encode_to_vec(&reply));
                 continue;
@@ -2643,6 +2647,8 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         voter.request(Request::SuppressDirectVoter(Some(1)));
     }
     let direct_election = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_ELECTION").is_some();
+    let reuse_election = direct_election
+        && std::env::var_os("MATRIXRAFT_BENCH_REUSE_ELECTION_CONNECTIONS").is_some();
     let probe_interval = Duration::from_millis(100);
     let probe = payload(0x5a);
     let mut attempts = 0;
@@ -2652,16 +2658,39 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         .find_map(|slot| {
             let deadline = failed_at + probe_interval * slot;
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let mut try_probe = |index: usize| {
+                attempts += 1;
+                let started = failed_at.elapsed();
+                voters[index]
+                    .try_direct_write(std::slice::from_ref(&probe), false)
+                    .map(|(measurement, _)| {
+                        (
+                            index,
+                            deadline - failed_at,
+                            started,
+                            measurement.client_time,
+                        )
+                    })
+            };
             if slot != 0 && (u64::from(slot) * 100).is_multiple_of(tick_ms) {
                 let tick_started = Instant::now();
                 if direct_election {
                     for voter in &voters[1..] {
                         voter.connection.borrow_mut().take();
                     }
-                    for voter in &voters[1..] {
-                        let traffic = voter.direct_tick();
-                        if first_tick_with_packets.is_none() && traffic.packets > 0 {
+                    for (index, voter) in voters.iter().enumerate().skip(1) {
+                        let reply = voter.with_connection(|stream| {
+                            exchange_binary(stream, BINARY_DIRECT_TICK, &[])
+                        });
+                        assert!(reply.packets.is_empty());
+                        if first_tick_with_packets.is_none() && reply.direct_packets > 0 {
                             first_tick_with_packets = Some(failed_at.elapsed());
+                        }
+                        if reuse_election && reply.tick_leader {
+                            tick_elapsed += tick_started.elapsed();
+                            return Some(
+                                try_probe(index).expect("tick leader must accept the probe"),
+                            );
                         }
                         voter.request(Request::CloseDirectPeers);
                         voter.connection.borrow_mut().take();
@@ -2683,18 +2712,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                         voter.connection.borrow_mut().take();
                     }
                 }
-                attempts += 1;
-                let started = failed_at.elapsed();
-                voters[index]
-                    .try_direct_write(std::slice::from_ref(&probe), false)
-                    .map(|(measurement, _)| {
-                        (
-                            index,
-                            deadline - failed_at,
-                            started,
-                            measurement.client_time,
-                        )
-                    })
+                try_probe(index)
             })
         })
         .expect("a surviving voter must acknowledge a write after election");
@@ -2710,7 +2728,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     );
 
     println!(
-        "successful_probe_scheduled_us={} election_tick_driver_total_us={} first_tick_with_packets_observed_us={} direct_election={direct_election}",
+        "successful_probe_scheduled_us={} election_tick_driver_total_us={} first_tick_with_packets_observed_us={} direct_election={direct_election} reuse_election_connections={reuse_election}",
         probe_scheduled.as_micros(),
         tick_elapsed.as_micros(),
         first_tick_with_packets.map_or_else(|| "none".into(), |elapsed| elapsed.as_micros().to_string()),
