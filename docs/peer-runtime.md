@@ -1164,6 +1164,10 @@ Run `three_voter_read_lease_measurements` to measure the first grant exchange
 and 512 subsequent reads. Set `MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS=1` to pace
 the reads at 2 ms intervals and delay delivery of each of four renewals while
 25 reads run under the previously confirmed deadline.
+On Linux, set `MATRIXRAFT_BENCH_LEASE_ROCKSDB_LIB` to the absolute path of an
+installed RocksDB shared library to read a seeded key from RocksDB. The
+benchmark opens and seeds the database before timing. With the variable
+unset, reads use the in-memory application value.
 
 ## Measuring durable writes across local processes
 

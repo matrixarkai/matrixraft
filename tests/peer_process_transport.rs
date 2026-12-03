@@ -728,13 +728,12 @@ fn peer_transport_child() {
                 #[cfg(target_os = "linux")]
                 Request::SeedLeaseStore => {
                     assert!(lease_store.is_none());
-                    let library = std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKS_FIXTURE").unwrap();
-                    let store = lease_rocks_fixture::RocksFixture::load(Path::new(&library));
-                    store.seed(
+                    let library = std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKSDB_LIB").unwrap();
+                    lease_store = Some(lease_rocks_fixture::RocksFixture::seed(
+                        Path::new(&library),
                         &root.join(format!("{id}.lease-db")),
                         applied.last().unwrap(),
-                    );
-                    lease_store = Some(store);
+                    ));
                 }
                 Request::PollReads(tokens) => {
                     reads.extend(
@@ -2681,7 +2680,8 @@ fn three_voter_read_lease_measurements() {
         &voters,
         leader.request(Request::Propose(VALUE.to_vec())).packets,
     );
-    if std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKS_FIXTURE").is_some() {
+    let rocksdb = std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKSDB_LIB").is_some();
+    if rocksdb {
         for voter in &voters {
             voter.request(Request::SeedLeaseStore);
         }
@@ -2775,7 +2775,7 @@ fn three_voter_read_lease_measurements() {
     assert!(read().is_empty(), "an expired lease must not serve reads");
     timings.sort_unstable();
     println!(
-        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0",
+        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb}",
         timings[(READS - 1) / 2].as_micros(),
         timings[(READS * 99).div_ceil(100) - 1].as_micros(),
         traffic.packets,
