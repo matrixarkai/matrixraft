@@ -4867,11 +4867,14 @@ impl DurablePeer {
         self.settle_witness_commit();
         self.store.cache.check()
     }
-    fn packets(&mut self, messages: Vec<Message>) -> Result<Vec<PeerPacket>, RaftError> {
+    fn append_packets(
+        &mut self,
+        messages: Vec<Message>,
+        output: &mut Vec<PeerPacket>,
+    ) -> Result<(), RaftError> {
         if self.drain_through.is_some() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut output = Vec::new();
         for mut message in messages {
             let to = message.to;
             self.thin_witness_message(&mut message);
@@ -4919,7 +4922,7 @@ impl DurablePeer {
                 bytes: self.encode_witness_message(&message)?,
             });
         }
-        Ok(output)
+        Ok(())
     }
     /// Whether local Ready or application work can be attempted. Deferred entries
     /// keep this true; back off application retries when their resource is unavailable.
@@ -5490,8 +5493,14 @@ impl DurablePeer {
                     }
                 }
             }
-            let mut early = self.packets(ready.take_messages())?;
-            if !early.is_empty() && ready.snapshot().is_empty() {
+            let mut early = Vec::new();
+            let packets = if self.early_sink.is_some() && ready.snapshot().is_empty() {
+                &mut early
+            } else {
+                &mut output
+            };
+            self.append_packets(ready.take_messages(), packets)?;
+            if !early.is_empty() {
                 if let Some(sink) = self.early_sink.as_mut() {
                     if let Some(voters) = &self.early_voters {
                         let previously_queued = output.len();
@@ -5589,8 +5598,7 @@ impl DurablePeer {
                 }
                 self.install_ready_append(staged, ready.entries(), ready.hs().cloned())?;
             }
-            output.extend(early);
-            output.extend(self.packets(ready.take_persisted_messages())?);
+            self.append_packets(ready.take_persisted_messages(), &mut output)?;
             let entries = ready.take_committed_entries();
             if let Some(entry) = entries.last() {
                 self.pending_apply = self.pending_apply.max(entry.index);
