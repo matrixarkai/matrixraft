@@ -1144,6 +1144,8 @@ application has reached the commit position. Read an application view at or
 beyond that position. If the method returns no position, use a fresh quorum
 read or retry acquisition. Requests allow holds from 1 millisecond to 1 second.
 The leader deadline is half the requested hold from the start of acquisition.
+Reads can continue under the last confirmed deadline while a renewal is
+pending. Only a confirmed renewal can extend that deadline.
 
 Only data leaders serve lease reads. A voting witness can grant the election
 fence. A nonvoting witness or learner cannot count toward the grant quorum.

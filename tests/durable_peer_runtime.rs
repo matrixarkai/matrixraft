@@ -870,6 +870,59 @@ fn forced_campaign_bypasses_lease_inhibition_but_waits_for_received_votes() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn a_pending_lease_renewal_keeps_the_last_confirmed_read_position() {
+    use std::time::Duration;
+
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    let hold = Duration::from_secs(1);
+    let packets = group.get_mut(&1).unwrap().begin_read_lease(hold).unwrap();
+    for packet in packets {
+        group
+            .get_mut(&packet.to)
+            .unwrap()
+            .step_owned(packet.bytes)
+            .unwrap();
+    }
+    pump(&mut group, &mut applied, None);
+
+    let leader = group.get_mut(&1).unwrap();
+    let confirmed = leader.read_lease_position().unwrap().unwrap();
+    let packets = leader.begin_read_lease(hold).unwrap();
+    assert_eq!(
+        leader.read_lease_position().unwrap().as_ref(),
+        Some(&confirmed)
+    );
+    // Withhold all grants until the renewal deadline has passed.
+    std::thread::sleep(hold / 2);
+    assert!(leader.read_lease_position().unwrap().is_none());
+    for packet in packets {
+        group
+            .get_mut(&packet.to)
+            .unwrap()
+            .step_owned(packet.bytes)
+            .unwrap();
+    }
+    pump(&mut group, &mut applied, None);
+    assert!(group[&1].read_lease_position().unwrap().is_none());
+
+    let packets = group.get_mut(&1).unwrap().begin_read_lease(hold).unwrap();
+    for packet in packets {
+        group
+            .get_mut(&packet.to)
+            .unwrap()
+            .step_owned(packet.bytes)
+            .unwrap();
+    }
+    pump(&mut group, &mut applied, None);
+    assert_eq!(group[&1].read_lease_position().unwrap(), Some(confirmed));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
     use std::time::Duration;
 
