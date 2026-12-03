@@ -34,7 +34,7 @@ thiserror = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Safe `fallocate` for WAL preallocation. Already in the dependency tree through `tempfile`.
-rustix = { version = "1", optional = true, default-features = false, features = ["fs", "std"] }
+rustix = { version = "1", optional = true, default-features = false, features = ["fs", "std", "time"] }
 
 [package.metadata.docs.rs]
 all-features = true

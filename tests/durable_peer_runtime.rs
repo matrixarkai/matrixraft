@@ -869,6 +869,47 @@ fn forced_campaign_bypasses_lease_inhibition_but_waits_for_received_votes() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+
+    let options = dir.options(3, vec![1, 2, 3]);
+    drop(group.remove(&3).unwrap());
+    let marker = options.wal_path.with_extension("read-lease.grant");
+    std::fs::File::create(marker).unwrap().sync_all().unwrap();
+    group.insert(3, DurablePeer::open(options).unwrap());
+    assert!(group.get_mut(&3).unwrap().campaign().is_err());
+    assert!(group.get_mut(&3).unwrap().force_campaign().is_err());
+    for _ in 0..32 {
+        group.get_mut(&3).unwrap().tick().unwrap();
+    }
+    pump(&mut group, &mut applied, None);
+    assert!(group[&1].is_leader());
+
+    group
+        .get_mut(&1)
+        .unwrap()
+        .propose(b"replicated".to_vec())
+        .unwrap();
+    pump(&mut group, &mut applied, None);
+    assert_eq!(applied[&3].last().unwrap().1, b"replicated");
+    let term = group[&3].term();
+    group.get_mut(&1).unwrap().transfer_leadership(3).unwrap();
+    pump(&mut group, &mut applied, None);
+    assert!(group[&1].is_leader());
+    assert_eq!(group[&3].term(), term);
+
+    group.get_mut(&2).unwrap().force_campaign().unwrap();
+    pump(&mut group, &mut applied, Some(1));
+    assert!(!group[&2].is_leader());
+    assert_eq!(group[&3].term(), term);
+}
+
+#[test]
 fn a_heartbeat_publishes_a_deferred_commit_to_idle_followers() {
     let dir = Directory::new();
     let mut group = peers(&dir);
