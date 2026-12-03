@@ -808,6 +808,7 @@ fn peer_transport_child() {
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
                 let mut traffic = ReplicationTraffic::default();
                 let mut acknowledged = !(write || has_handoff_probe);
+                let mut probe_ready_pending = false;
                 loop {
                     if transfer_observed_us.is_none()
                         && transfer_target.is_some_and(|target| peer.leader_id() == Some(target))
@@ -816,12 +817,15 @@ fn peer_transport_child() {
                         if let Some(payload) = handoff_probe.take() {
                             transfer_probe_started = Some(Instant::now());
                             transfer_probe_index = Some(peer.propose(payload).unwrap().index);
-                            queue.extend(collect_ready(
-                                &mut peer,
-                                &mut applied,
-                                &mut snapshot_restores,
-                            ));
+                            probe_ready_pending = true;
                         }
+                    }
+                    if std::mem::take(&mut probe_ready_pending) {
+                        queue.extend(collect_ready(
+                            &mut peer,
+                            &mut applied,
+                            &mut snapshot_restores,
+                        ));
                     }
                     if direct_read
                         && read_quorum_us.is_none()
@@ -892,11 +896,17 @@ fn peer_transport_child() {
                     traffic.encoded_bytes += bytes.len();
                     if to == id {
                         peer.step(&bytes).unwrap();
-                        queue.extend(collect_ready(
-                            &mut peer,
-                            &mut applied,
-                            &mut snapshot_restores,
-                        ));
+                        if handoff_probe.is_some() && peer.is_leader() {
+                            // Include the probe in the Ready that first makes the new
+                            // leader's election entry durable.
+                            probe_ready_pending = true;
+                        } else {
+                            queue.extend(collect_ready(
+                                &mut peer,
+                                &mut applied,
+                                &mut snapshot_restores,
+                            ));
+                        }
                     } else {
                         let stream = outbound
                             .entry(to)
