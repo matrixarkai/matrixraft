@@ -2740,10 +2740,17 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         .iter()
         .map(|voter| {
             let reply = voter.request(Request::Inspect);
+            let allocations = remote_allocations.then(|| {
+                voter
+                    .request(Request::StopProcessAllocations)
+                    .allocations
+                    .unwrap()
+            });
             (
                 reply.logical_wal_bytes.unwrap(),
                 reply.wal_barriers.unwrap(),
                 reply.wal_records.unwrap(),
+                allocations,
             )
         })
         .collect();
@@ -2783,14 +2790,17 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let mut wal_growth = 0;
     let mut wal_barriers = 0;
     let mut wal_records = 0;
-    for (voter, (bytes_before, barriers_before, records_before)) in voters[1..].iter().zip(before) {
-        if remote_allocations {
+    for (voter, (bytes_before, barriers_before, records_before, allocations_before)) in
+        voters[1..].iter().zip(before)
+    {
+        if let Some(allocations_before) = allocations_before {
             let sample = voter
                 .request(Request::StopProcessAllocations)
                 .allocations
                 .unwrap();
-            allocations.calls += sample.calls;
-            allocations.requested_bytes += sample.requested_bytes;
+            allocations.calls += sample.calls - allocations_before.calls;
+            allocations.requested_bytes +=
+                sample.requested_bytes - allocations_before.requested_bytes;
         }
         let inspected = voter.request(Request::Inspect);
         wal_growth += inspected.logical_wal_bytes.unwrap() - bytes_before;
