@@ -3664,6 +3664,7 @@ fn five_voter_leader_transfer_measurements() {
         }
     }
     let mut leader = 0;
+    let probe = vec![vec![42; 64]];
     let mut expected = Vec::new();
     let mut transfers = Vec::with_capacity(rounds);
     let mut transfer_packets = 0;
@@ -3686,9 +3687,13 @@ fn five_voter_leader_transfer_measurements() {
         let target = (leader + 1) % voters.len();
         if target_drives {
             voters[leader].request(Request::CloseDirectPeers);
+            if round > 0 {
+                let former = (leader + voters.len() - 1) % voters.len();
+                assert!(voters[former].try_direct_write(&probe, false).is_none());
+                voters[former].connection.borrow_mut().take();
+            }
         }
         let started = Instant::now();
-        let probe = vec![vec![42; 64]];
         let mut early_ack = None;
         let mut handoff = voters[leader].request(Request::TransferLeader {
             target: (target + 1) as u64,
@@ -3752,9 +3757,13 @@ fn five_voter_leader_transfer_measurements() {
             write_us,
             handoff.transfer_observed_us.unwrap(),
         ));
-        voters[target].request(Request::CloseDirectPeers);
-        assert!(voters[leader].try_direct_write(&probe, false).is_none());
-        expected.extend(probe);
+        // Keep target links for the next write set. Check the former leader
+        // before the next handoff, after releasing those links.
+        if !target_drives || round + 1 == rounds {
+            voters[target].request(Request::CloseDirectPeers);
+            assert!(voters[leader].try_direct_write(&probe, false).is_none());
+        }
+        expected.extend(probe.iter().cloned());
         leader = target;
     }
     report_benchmark_boundary("workload", "end");
