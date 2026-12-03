@@ -869,6 +869,34 @@ fn forced_campaign_bypasses_lease_inhibition_but_waits_for_received_votes() {
 }
 
 #[test]
+fn a_heartbeat_publishes_a_deferred_commit_to_idle_followers() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+
+    let leader = group.get_mut(&1).unwrap();
+    leader.set_deferred_commit_broadcast(true);
+    let log = leader.propose(b"deferred commit".to_vec()).unwrap();
+    pump(&mut group, &mut applied, None);
+    assert_eq!(group[&1].applied_index(), log.index);
+    assert!((2..=3).all(|id| group[&id].applied_index() < log.index));
+
+    for _ in 0..PeerTuning::default().heartbeat_tick {
+        group.get_mut(&1).unwrap().tick().unwrap();
+        pump(&mut group, &mut applied, None);
+    }
+    assert_eq!(
+        applied[&1].last().unwrap(),
+        &(log.index, b"deferred commit".to_vec())
+    );
+    for id in 2..=3 {
+        assert_eq!(applied[&id], applied[&1]);
+    }
+}
+
+#[test]
 fn an_isolated_leader_cannot_reuse_read_confirmation_after_a_forced_election() {
     let dir = Directory::new();
     let mut group = peers(&dir);

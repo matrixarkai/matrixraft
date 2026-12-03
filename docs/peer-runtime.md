@@ -1240,6 +1240,14 @@ mode uses one inflight append per voter to match the benchmark's request/reply
 workers. The submission rate ends before the final drain. Replication and allocation totals
 include the drain, and the benchmark still verifies every voter after restart.
 
+`DurablePeer::set_deferred_commit_broadcast(true)` lets the leader publish
+ordinary commit updates on subsequent appends or heartbeats. It may delay
+follower application until the next heartbeat, so the host must continue
+driving ticks during idle periods. Use
+`MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` with the overlap mode to measure
+this option. The final drain includes a heartbeat before verifying the
+followers' applied history.
+
 Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
 direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
 enable `MATRIXRAFT_BENCH_EARLY_SEND` for parallel voter dispatch. The benchmark

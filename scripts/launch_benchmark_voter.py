@@ -46,6 +46,7 @@ def main():
         or (name.startswith("MATRIXRAFT_BENCH_VOTER_") and name.endswith("_ADDR"))
         or name in {"MATRIXRAFT_BENCH_EARLY_SEND", "MATRIXRAFT_BENCH_DEFERRED_PARALLEL",
                     "MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES",
+                    "MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST",
                     "MATRIXRAFT_BENCH_WAL_ZERO_FILL_BYTES",
                     "MATRIXRAFT_BENCH_COMPACT_WATERMARKS",
                     "MATRIXRAFT_BENCH_EARLY_QUORUM_ONLY",

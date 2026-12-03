@@ -3373,6 +3373,12 @@ impl DurablePeer {
     pub fn term(&self) -> u64 {
         self.raw.raft.term
     }
+    /// Defer standalone commit notifications to a later append or heartbeat.
+    /// Followers may wait until the next heartbeat to apply committed entries.
+    pub fn set_deferred_commit_broadcast(&mut self, defer: bool) {
+        self.raw.skip_bcast_commit(defer);
+    }
+
     /// Install a sink that receives a leader's append and heartbeat packets as soon as the Ready
     /// that produced them is taken, before its journal write and fsync.
     ///
