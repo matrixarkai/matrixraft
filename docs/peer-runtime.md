@@ -1266,9 +1266,10 @@ The old leader drives the handoff exchange directly with its peers.
 Set `MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES=1` to pass the handoff message
 to the caught-up target and let it drive the election from its own connections.
 With target-driven handoffs, set `MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE=1`
-to submit the first write when the target becomes leader and acknowledge it
-after it applies. In this mode the exchange timing and traffic include the
-probe, which overlaps the remaining election exchange.
+to submit the first write before processing the Ready from the winning vote.
+The election entry and probe can share a durability barrier. The target
+acknowledges the probe after its log position is applied, and the exchange
+timing and traffic include the probe.
 The benchmark verifies that the old leader rejects a post-transfer write and
 that every voter recovers the complete history after restart.
 The `transfer_tail_exchange_us` line breaks down the p99 sample into the
