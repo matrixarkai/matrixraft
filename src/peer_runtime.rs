@@ -4496,6 +4496,16 @@ impl DurablePeer {
         self.step_packet(bytes.as_ref(), Some(&bytes))
     }
 
+    /// Process a transport frame and return its storage to the caller, including
+    /// when validation fails. The frame contents remain available until the
+    /// caller overwrites them for another receive.
+    pub fn step_reusing_buffer(&mut self, frame: &mut Vec<u8>) -> Result<(), RaftError> {
+        let bytes = prost::bytes::Bytes::from(std::mem::take(frame));
+        let result = self.step_packet(bytes.as_ref(), Some(&bytes));
+        *frame = Vec::from(bytes);
+        result
+    }
+
     fn step_packet(
         &mut self,
         bytes: &[u8],
@@ -6534,6 +6544,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn receive_buffer_reuse_still_rejects_noncanonical_packets() {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
@@ -6560,13 +6571,22 @@ mod tests {
             message: inner.into(),
         }
         .encode_to_vec();
-        assert!(peer.step(&malformed).is_err());
+        let mut frame = Vec::with_capacity(1024);
+        let pointer = frame.as_ptr();
+        frame.extend_from_slice(&malformed);
+        assert!(peer.step_reusing_buffer(&mut frame).is_err());
+        assert_eq!(frame, malformed);
+        assert_eq!(frame.as_ptr(), pointer);
         assert_eq!(peer.term(), 0);
         let mut duplicate = valid.clone();
         duplicate.extend_from_slice(&[0x08, 1]); // Repeated envelope version.
         assert!(peer.step(&duplicate).is_err());
         assert_eq!(peer.term(), 0);
-        peer.step(&valid).unwrap();
+        frame.clear();
+        frame.extend_from_slice(&valid);
+        peer.step_reusing_buffer(&mut frame).unwrap();
+        assert_eq!(frame, valid);
+        assert_eq!(frame.as_ptr(), pointer);
         assert_eq!(peer.term(), 1);
     }
 
