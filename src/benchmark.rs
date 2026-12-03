@@ -1157,10 +1157,6 @@ pub fn matrixraft_probe_baseline_raft_native_benchmark(
     let mut supported_workloads = Vec::new();
     if kvserver_binary.is_some() && kvbench_binary.is_some() {
         supported_workloads.push(BenchmarkWorkload::SingleKeyWrites.id().to_string());
-        supported_workloads.push(BenchmarkWorkload::BatchedWrites.id().to_string());
-        supported_workloads.push(BenchmarkWorkload::ReplicationBatching.id().to_string());
-        supported_workloads.push(BenchmarkWorkload::ReadIndexReads.id().to_string());
-        supported_workloads.push(BenchmarkWorkload::LeaseReads.id().to_string());
     }
 
     let required = matrixraft_baseline_raft_benchmark_workloads()
