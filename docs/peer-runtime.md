@@ -1237,6 +1237,11 @@ default 100 ms, with the same nominal 1 s election and 200 ms heartbeat
 intervals.
 Set `MATRIXRAFT_BENCH_PAYLOAD_BYTES` to a value from 1 to 4096 to vary the
 command size in either test. The default is 4096 bytes.
+Set `MATRIXRAFT_BENCH_DIRECT_ELECTION=1` to have each tick exchange packets
+over voter-to-voter connections during failover. The controller still
+schedules ticks and probes. In direct mode, the first tick that produces
+packets is observed after the exchange returns. With the default relay,
+the controller observes the packets before forwarding them.
 
 Write latency phases cover the 256 post-election writes while the stopped voter
 is offline. Set `MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` to defer standalone
