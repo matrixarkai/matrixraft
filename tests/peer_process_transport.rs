@@ -2887,6 +2887,7 @@ fn five_voter_leader_transfer_measurements() {
     });
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
     let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
+    let serial_writes = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_SERIAL_WRITES").is_some();
     assert!(!early_probe || target_drives);
     let root = tempfile::tempdir().unwrap();
     let start = || {
@@ -2919,7 +2920,10 @@ fn five_voter_leader_transfer_measurements() {
         let writes: Vec<_> = (0..8)
             .map(|entry| vec![(round * 8 + entry) as u8; 64])
             .collect();
-        voters[leader].direct_write(&writes, false);
+        let write_width = if serial_writes { 1 } else { writes.len() };
+        for entries in writes.chunks(write_width) {
+            voters[leader].direct_write(entries, false);
+        }
         expected.extend(writes);
         let target = (leader + 1) % voters.len();
         if target_drives {
@@ -3029,7 +3033,7 @@ fn five_voter_leader_transfer_measurements() {
         transfers[(transfers.len() * 99).div_ceil(100) - 1];
     let median = transfers[(transfers.len() - 1) / 2].0;
     println!(
-        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe}",
+        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe} serial_writes={serial_writes}",
         transfers.len(),
         expected.len(),
         total.as_micros(),
