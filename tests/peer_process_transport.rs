@@ -2830,6 +2830,21 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         catchup_traffic.encoded_bytes,
         expected.iter().map(Vec::len).sum::<usize>(),
     );
+    drop(voters);
+    let voters: Vec<_> = (1..=count).map(start).collect();
+    deliver(&voters, voters[leader].request(Request::Campaign).packets);
+    for (index, voter) in voters.iter().enumerate() {
+        assert_eq!(
+            voter.request(Request::Inspect).applied,
+            expected,
+            "voter {} must recover the full history after restart",
+            index + 1,
+        );
+    }
+    println!(
+        "restart_verified_writes={} restart_verified_voters={count}",
+        expected.len(),
+    );
     let p99 = report_write_quorum_latency(&mut timings);
     println!(
         "post_failover_writes={} client_quorum_p99_us={p99} caught_up_voters={count}",
