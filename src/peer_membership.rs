@@ -2,7 +2,9 @@
 // Copyright 2026 MatrixArkAI
 //! Explicit opt-in configuration changes for durable peers.
 use super::*;
-use raft_core::eraftpb::{ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2};
+use raft_core::eraftpb::{
+    ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, MessageType,
+};
 
 /// One membership operation. Acceptance is not a commit acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -546,8 +548,43 @@ impl DurablePeer {
     pub(super) fn schedule_automatic_promotion(&mut self) -> Result<(), RaftError> {
         if let Some(id) = self.automatic_promotion_candidate() {
             self.propose_membership_auto(MembershipChange::Promote(id))?;
+            return Ok(());
         }
-        Ok(())
+
+        // A caught-up learner can leave an empty append in Ready. Try the
+        // usual promotion checks with just that packet set aside. Only a
+        // replacement append carrying its prefix and commit can supersede it.
+        let [packet] = self.raw.raft.msgs.as_slice() else {
+            return Ok(());
+        };
+        if packet.get_msg_type() != MessageType::MsgAppend
+            || !packet.entries.is_empty()
+            || packet.term != self.term()
+            || !self.automatic_learners.contains(&packet.to)
+        {
+            return Ok(());
+        }
+        let queued = self.raw.raft.msgs.pop().unwrap();
+        let result = if self.automatic_promotion_candidate() == Some(queued.to) {
+            self.propose_membership_auto(MembershipChange::Promote(queued.to))
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        if result.is_err()
+            || !self.raw.raft.msgs.iter().any(|packet| {
+                packet.get_msg_type() == MessageType::MsgAppend
+                    && packet.to == queued.to
+                    && packet.term == queued.term
+                    && packet.index == queued.index
+                    && packet.log_term == queued.log_term
+                    && packet.commit >= queued.commit
+                    && !packet.entries.is_empty()
+            })
+        {
+            self.raw.raft.msgs.insert(0, queued);
+        }
+        result
     }
 }
 
