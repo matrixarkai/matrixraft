@@ -1472,7 +1472,10 @@ MATRIXRAFT_BENCH_SUPERVISE_PEERS=1 MATRIXRAFT_BENCH_PARALLEL_QUORUM_DELIVERY=1 \
 ```
 
 Set `MATRIXRAFT_BENCH_SPARSE_QUORUM_WRITES=1` to write to only one group
-during the timed rounds. Both groups still participate in the recovery checks.
+during the timed rounds. Both groups still participate in the recovery checks. Set
+`MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS` for 1 through 128 rounds, with 16 as the
+default. Use 128 rounds to compare round p99 without making it the maximum
+sample by definition.
 
 The controller measures proposal replies and the time until each round's packet
 delivery settles. Voter Ready time is summed across all voters, including work

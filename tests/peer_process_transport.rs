@@ -1752,8 +1752,8 @@ mod shared_processes {
     fn shared_wal_batches_two_tcp_quorums_and_recovers_after_process_restart() {
         for count in [3, 5] {
             for payload_bytes in [64, 4096] {
-                let independent = run_tcp_quorums(count, payload_bytes, false, false);
-                let shared = run_tcp_quorums(count, payload_bytes, true, false);
+                let independent = run_tcp_quorums(count, payload_bytes, 16, false, false);
+                let shared = run_tcp_quorums(count, payload_bytes, 16, true, false);
                 assert_eq!(
                     shared, independent,
                     "batching changed WAL growth or traffic with {count} voters and {payload_bytes}-byte writes",
@@ -1767,12 +1767,20 @@ mod shared_processes {
     fn five_voter_shared_quorum_measurements() {
         let shared = std::env::var_os("MATRIXRAFT_BENCH_INDEPENDENT_QUORUM_WALS").is_none();
         let sparse = std::env::var_os("MATRIXRAFT_BENCH_SPARSE_QUORUM_WRITES").is_some();
-        run_tcp_quorums(5, 4096, shared, sparse);
+        let rounds = std::env::var("MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS").map_or(16, |value| {
+            value
+                .parse::<u8>()
+                .ok()
+                .filter(|rounds| (1..=128).contains(rounds))
+                .expect("MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS must be between 1 and 128")
+        });
+        run_tcp_quorums(5, 4096, rounds, shared, sparse);
     }
 
     fn run_tcp_quorums(
         count: u64,
         payload_bytes: usize,
+        rounds: u8,
         shared: bool,
         sparse: bool,
     ) -> (u64, usize, usize) {
@@ -1843,16 +1851,15 @@ mod shared_processes {
             .iter()
             .map(|voter| voter.exchange(GroupRequest::Inspect))
             .collect();
-        const ROUNDS: u8 = 16;
         let mut expected: [Vec<Vec<u8>>; 2] = Default::default();
         let mut latencies = Vec::new();
         let mut proposal_latencies = Vec::new();
         let mut traffic = ReplicationTraffic::default();
         let append_barriers = if shared || sparse { 1 } else { 2 };
-        for round in 0..ROUNDS {
+        for round in 0..rounds {
             let payloads = [
                 Some(vec![round; payload_bytes]),
-                (!sparse).then(|| vec![round + ROUNDS; payload_bytes]),
+                (!sparse).then(|| vec![round + rounds; payload_bytes]),
             ];
             let expected_counts = std::array::from_fn(|group| expected[group].len());
             for (group, payload) in expected.iter_mut().zip(&payloads) {
@@ -1890,24 +1897,25 @@ mod shared_processes {
             allocations.requested_bytes +=
                 reply.allocations.requested_bytes - initial.allocations.requested_bytes;
         }
-        assert_eq!(leader_barriers, 2 * u64::from(ROUNDS) * append_barriers);
+        assert_eq!(leader_barriers, 2 * u64::from(rounds) * append_barriers);
         latencies.sort_unstable();
         proposal_latencies.sort_unstable();
-        let submitted = ROUNDS as usize * if sparse { 1 } else { 2 } * payload_bytes;
+        let submitted = rounds as usize * if sparse { 1 } else { 2 } * payload_bytes;
         let mode = if shared { "shared" } else { "independent" };
         println!(
-            "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={ROUNDS} payload_bytes={payload_bytes} submitted_bytes={submitted} \
+            "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
             allocations.requested_bytes,
             voter_ready_nanos / 1000,
-            proposal_latencies[proposal_latencies.len() / 2 - 1].as_micros(),
-            latencies[latencies.len() / 2 - 1].as_micros(),
+            proposal_latencies[(proposal_latencies.len() - 1) / 2].as_micros(),
+            latencies[(latencies.len() - 1) / 2].as_micros(),
             latencies.last().unwrap().as_micros(),
+            latencies[(latencies.len() * 99).div_ceil(100) - 1].as_micros(),
         );
         drop(voters);
         let mut recovered = start();
