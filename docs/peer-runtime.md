@@ -1259,7 +1259,8 @@ The `read_client_p99_us` line measures the client round trip to that confirmatio
 The controller drains each exchange before submitting the next set.
 
 Run `five_voter_leader_transfer_measurements` to rotate leadership between
-five live voters. Each round commits eight writes before requesting the
+five live voters. Set `MATRIXRAFT_BENCH_TRANSFER_ROUNDS` to select 1–256
+rounds. The default is 32. Each round commits eight writes before requesting the
 handoff and measures until the first write is acknowledged by the new leader.
 The old leader drives the handoff exchange directly with its peers.
 Set `MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES=1` to pass the handoff message
