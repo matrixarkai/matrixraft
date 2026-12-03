@@ -301,6 +301,38 @@ fn configure_stream(stream: &TcpStream) {
         .unwrap();
 }
 
+fn next_ready_connection(listener: &TcpListener, idle: &mut Vec<TcpStream>) -> TcpStream {
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                configure_stream(&stream);
+                stream.set_nonblocking(true).unwrap();
+                idle.push(stream);
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(error) => panic!("accept voter connection: {error}"),
+        }
+        let mut index = 0;
+        while index < idle.len() {
+            match idle[index].peek(&mut [0]) {
+                Ok(0) => {
+                    idle.swap_remove(index);
+                }
+                Ok(_) => {
+                    let stream = idle.swap_remove(index);
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => index += 1,
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => panic!("peek voter connection: {error}"),
+            }
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
 fn configured_voter_address(id: u64) -> Option<String> {
     std::env::var(format!("MATRIXRAFT_BENCH_VOTER_{id}_ADDR")).ok()
 }
@@ -630,10 +662,25 @@ fn peer_transport_child() {
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
     let mut frame = Vec::new();
-    for connection in listener.incoming() {
-        let mut stream = connection.unwrap();
-        configure_stream(&stream);
+    let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some();
+    let mut idle = Vec::new();
+    listener.set_nonblocking(persistent).unwrap();
+    loop {
+        let mut stream = if persistent {
+            next_ready_connection(&listener, &mut idle)
+        } else {
+            let (stream, _) = listener.accept().unwrap();
+            configure_stream(&stream);
+            stream
+        };
+        let mut served = false;
         loop {
+            if persistent && served {
+                stream.set_nonblocking(true).unwrap();
+                idle.push(stream);
+                break;
+            }
+            served = true;
             let http = lease_http && lease_http_fixture::is_request(&stream);
             if http {
                 frame.clear();
@@ -1070,7 +1117,8 @@ fn peer_transport_child() {
                 assert!(acknowledged && (!write || applied.len() == expected_applied));
                 (traffic.packets, traffic.encoded_bytes)
             });
-            if std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some()
+            if !persistent
+                && std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some()
                 && direct_traffic.is_some()
             {
                 outbound.clear();
@@ -3215,16 +3263,22 @@ fn four_voter_learner_promotion_measurements() {
         }
     }
     let direct = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some();
+    let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some();
+    assert!(!persistent || direct);
     report_benchmark_boundary("learner", "start");
     let started = Instant::now();
     let mut catchup = ReplicationTraffic::default();
     let promoted = (0..100).any(|_| {
         let traffic = if direct {
-            for voter in &voters {
-                voter.connection.borrow_mut().take();
+            if !persistent {
+                for voter in &voters {
+                    voter.connection.borrow_mut().take();
+                }
             }
             let leader = voters[0].direct_tick();
-            voters[0].connection.borrow_mut().take();
+            if !persistent {
+                voters[0].connection.borrow_mut().take();
+            }
             let learner = voters[3].direct_tick();
             ReplicationTraffic {
                 packets: leader.packets + learner.packets,
@@ -3273,6 +3327,12 @@ fn four_voter_learner_promotion_measurements() {
         }
         assert!(calls > 0 && bytes > 0);
         println!("catchup_allocation_calls={calls} catchup_allocation_requested_bytes={bytes}");
+    }
+    if persistent {
+        for voter in [&voters[0], &voters[3]] {
+            voter.request(Request::DrainDirectReplies);
+            voter.request(Request::CloseDirectPeers);
+        }
     }
     let restored = inspect_metadata(&voters[3]);
     verify_values(&voters[3], &expected);
