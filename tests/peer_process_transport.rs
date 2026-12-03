@@ -2580,6 +2580,8 @@ fn run_write_failover_measurements(count: u64) {
     let mut voters: Vec<_> = (1..=count).map(start).collect();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
 
+    let defer_commit = std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some();
+    let tick_ms = election_tick_millis();
     let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
     let mut state = 0x6a09_e667_f3bc_c909_u64;
     let mut payload = |value| {
@@ -2603,6 +2605,11 @@ fn run_write_failover_measurements(count: u64) {
         );
         expected.push(payload);
     }
+    if defer_commit {
+        for _ in 0..200 / tick_ms {
+            deliver(&voters, voters[0].request(Request::Tick).packets);
+        }
+    }
     for voter in &voters {
         assert_eq!(voter.request(Request::Inspect).applied, expected);
     }
@@ -2613,7 +2620,6 @@ fn run_write_failover_measurements(count: u64) {
     for voter in &voters[1..] {
         voter.request(Request::SuppressDirectVoter(Some(1)));
     }
-    let tick_ms = election_tick_millis();
     let probe_interval = Duration::from_millis(100);
     let probe = payload(0x5a);
     let mut attempts = 0;
@@ -2670,6 +2676,10 @@ fn run_write_failover_measurements(count: u64) {
         expected.push(payload);
     }
     report_benchmark_boundary("workload", "end");
+    if defer_commit {
+        voters[leader].direct_heartbeat();
+    }
+    report_benchmark_boundary("replication_drain", "end");
     voters[leader].request(Request::CloseDirectPeers);
     let mut allocations = PeerAllocations::default();
     let mut wal_growth = 0;

@@ -1236,8 +1236,12 @@ the full payload history afterward. Set
 default 100 ms, with the same nominal 1 s election and 200 ms heartbeat
 intervals.
 
-Write latency phases, WAL growth, and optional voter allocation samples cover
-the 256 post-election writes while the stopped voter is still offline.
+Write latency phases cover the 256 post-election writes while the stopped voter
+is offline. Set `MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` to defer standalone
+commit notifications during the run. The fixture drives a heartbeat before the
+crash and after the timed writes, so it can verify the replicas' applied logs.
+WAL growth and optional allocation samples include that final heartbeat, and
+the replication drain timestamp precedes the stopped voter's restart.
 
 Set `MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP=1` to checkpoint on the replacement
 leader before restarting the stopped voter. This run requires one snapshot
