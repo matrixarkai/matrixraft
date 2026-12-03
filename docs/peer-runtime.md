@@ -1160,6 +1160,11 @@ users and let outstanding grants expire before moving to a runtime that
 does not understand the marker or grant packets. Upgrade the voters before
 enabling host-side acquisition.
 
+Run `three_voter_read_lease_measurements` to measure the first grant exchange
+and 512 subsequent reads. Set `MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS=1` to pace
+the reads at 2 ms intervals and delay delivery of each of four renewals while
+25 reads run under the previously confirmed deadline.
+
 ## Measuring durable writes across local processes
 
 To inspect durable writes across separate local processes, run:
