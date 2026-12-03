@@ -1074,6 +1074,11 @@ fn peer_transport_child() {
                 && direct_traffic.is_some()
             {
                 outbound.clear();
+                // Each voter handles one TCP connection at a time. Release
+                // the worker connections before the next voter drives Ready.
+                if let Some(worker) = early.take() {
+                    worker.stop(&mut peer);
+                }
             }
             if direct_read {
                 assert!(
