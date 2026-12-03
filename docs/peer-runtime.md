@@ -1356,7 +1356,9 @@ fourth through a file-backed checkpoint. The benchmark measures catch-up and
 promotion, then verifies the four-voter configuration and applied data after
 restart. It reports the learner's application restore duration and completion
 timestamp. Compare that timestamp with the promotion timestamp only when the
-processes share a clock.
+processes share a clock. With `MATRIXRAFT_BENCH_DIRECT_LEARNER=1`, set
+`MATRIXRAFT_BENCH_EARLY_SEND=1` to dispatch peer exchanges in parallel. The
+fixture releases those connections before the next voter drives Ready.
 
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
