@@ -2469,66 +2469,7 @@ fn run_durable_batch(
     }
     exchange_times.sort_unstable();
     if direct {
-        println!(
-            "first_client_quorum_us={}",
-            commit_times[0].client_time.as_micros()
-        );
-        let mut values = Vec::with_capacity(commit_times.len());
-        values.extend(commit_times[1..].iter().map(|m| m.client_time.as_micros()));
-        if !values.is_empty() {
-            values.sort_unstable();
-            println!(
-                "subsequent_client_quorum_samples={} subsequent_client_quorum_p50_us={} subsequent_client_quorum_p99_us={}",
-                values.len(),
-                values[(values.len() - 1) / 2],
-                values[(values.len() * 99).div_ceil(100) - 1],
-            );
-        }
-        commit_times.sort_unstable_by_key(|sample| sample.client_time);
-        let p50 = &commit_times[(commit_times.len() - 1) / 2];
-        let p99 = &commit_times[(commit_times.len() * 99).div_ceil(100) - 1];
-        let slowest = commit_times.last().unwrap();
-        println!(
-            "client_quorum_samples={} client_quorum_p50_us={} client_quorum_p99_us={}",
-            commit_times.len(),
-            p50.client_time.as_micros(),
-            p99.client_time.as_micros(),
-        );
-        let phases: [(&str, fn(&QuorumMeasurement) -> u128); 3] = [
-            ("initial_ready", |sample| {
-                u128::from(sample.initial_ready_us)
-            }),
-            ("post_ready", |sample| u128::from(sample.post_ready_us)),
-            ("outside_ready", |sample| {
-                sample.client_time.as_micros().saturating_sub(
-                    u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us),
-                )
-            }),
-        ];
-        for (phase, read) in phases {
-            values.clear();
-            values.extend(commit_times.iter().map(read));
-            values.sort_unstable();
-            println!(
-                "quorum_latency_phase phase={phase} samples={} p50_us={} p99_us={} max_us={}",
-                values.len(),
-                values[(values.len() - 1) / 2],
-                values[(values.len() * 99).div_ceil(100) - 1],
-                values.last().unwrap(),
-            );
-        }
-        for (rank, sample) in [("p50", p50), ("p99", p99), ("max", slowest)] {
-            let client = sample.client_time.as_micros();
-            let measured = u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us);
-            println!(
-                "quorum_latency_component rank={rank} client_us={client} \
-                 initial_ready_us={} post_ready_us={} outside_ready_us={} ready_started_unix_us={}",
-                sample.initial_ready_us,
-                sample.post_ready_us,
-                client.saturating_sub(measured),
-                sample.ready_started_unix_us,
-            );
-        }
+        report_write_quorum_latency(&mut commit_times);
     }
     let submitted_bytes = expected.len() * payload_bytes;
     println!(
@@ -2555,6 +2496,70 @@ fn run_durable_batch(
         exchange_times.last().unwrap().as_micros(),
     );
     (growth, traffic, allocations)
+}
+
+fn report_write_quorum_latency(commit_times: &mut [QuorumMeasurement]) -> u128 {
+    println!(
+        "first_client_quorum_us={}",
+        commit_times[0].client_time.as_micros()
+    );
+    let mut values = Vec::with_capacity(commit_times.len());
+    values.extend(commit_times[1..].iter().map(|m| m.client_time.as_micros()));
+    if !values.is_empty() {
+        values.sort_unstable();
+        println!(
+            "subsequent_client_quorum_samples={} subsequent_client_quorum_p50_us={} subsequent_client_quorum_p99_us={}",
+            values.len(),
+            values[(values.len() - 1) / 2],
+            values[(values.len() * 99).div_ceil(100) - 1],
+        );
+    }
+    commit_times.sort_unstable_by_key(|sample| sample.client_time);
+    let p50 = &commit_times[(commit_times.len() - 1) / 2];
+    let p99 = &commit_times[(commit_times.len() * 99).div_ceil(100) - 1];
+    let slowest = commit_times.last().unwrap();
+    println!(
+        "client_quorum_samples={} client_quorum_p50_us={} client_quorum_p99_us={}",
+        commit_times.len(),
+        p50.client_time.as_micros(),
+        p99.client_time.as_micros(),
+    );
+    let phases: [(&str, fn(&QuorumMeasurement) -> u128); 3] = [
+        ("initial_ready", |sample| {
+            u128::from(sample.initial_ready_us)
+        }),
+        ("post_ready", |sample| u128::from(sample.post_ready_us)),
+        ("outside_ready", |sample| {
+            sample.client_time.as_micros().saturating_sub(
+                u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us),
+            )
+        }),
+    ];
+    for (phase, read) in phases {
+        values.clear();
+        values.extend(commit_times.iter().map(read));
+        values.sort_unstable();
+        println!(
+            "quorum_latency_phase phase={phase} samples={} p50_us={} p99_us={} max_us={}",
+            values.len(),
+            values[(values.len() - 1) / 2],
+            values[(values.len() * 99).div_ceil(100) - 1],
+            values.last().unwrap(),
+        );
+    }
+    for (rank, sample) in [("p50", p50), ("p99", p99), ("max", slowest)] {
+        let client = sample.client_time.as_micros();
+        let measured = u128::from(sample.initial_ready_us) + u128::from(sample.post_ready_us);
+        println!(
+            "quorum_latency_component rank={rank} client_us={client} \
+             initial_ready_us={} post_ready_us={} outside_ready_us={} ready_started_unix_us={}",
+            sample.initial_ready_us,
+            sample.post_ready_us,
+            client.saturating_sub(measured),
+            sample.ready_started_unix_us,
+        );
+    }
+    p99.client_time.as_micros()
 }
 
 #[test]
@@ -2661,7 +2666,7 @@ fn run_write_failover_measurements(count: u64) {
     for round in 0..256 {
         let payload = payload((round as u8).wrapping_add(1));
         let (measurement, _) = voters[leader].direct_write(std::slice::from_ref(&payload), false);
-        timings.push(measurement.client_time);
+        timings.push(measurement);
         expected.push(payload);
     }
     report_benchmark_boundary("workload", "end");
@@ -2803,11 +2808,10 @@ fn run_write_failover_measurements(count: u64) {
         catchup_traffic.encoded_bytes,
         expected.iter().map(Vec::len).sum::<usize>(),
     );
-    timings.sort_unstable();
+    let p99 = report_write_quorum_latency(&mut timings);
     println!(
-        "post_failover_writes={} client_quorum_p99_us={} caught_up_voters={count}",
+        "post_failover_writes={} client_quorum_p99_us={p99} caught_up_voters={count}",
         timings.len(),
-        timings[(timings.len() * 99).div_ceil(100) - 1].as_micros(),
     );
 }
 

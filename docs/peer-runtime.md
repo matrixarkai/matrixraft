@@ -1236,8 +1236,8 @@ the full payload history afterward. Set
 default 100 ms, with the same nominal 1 s election and 200 ms heartbeat
 intervals.
 
-WAL growth and optional voter allocation samples cover the 256 post-election
-writes, before the stopped voter rejoins.
+Write latency phases, WAL growth, and optional voter allocation samples cover
+the 256 post-election writes while the stopped voter is still offline.
 
 Set `MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP=1` to checkpoint on the replacement
 leader before restarting the stopped voter. This run requires one snapshot
