@@ -1272,6 +1272,9 @@ Set `MATRIXRAFT_BENCH_FILE_CHECKPOINT=1` together with snapshot catch-up to
 create a file-backed checkpoint and retain 16 subsequent writes in the log.
 The restarted voter must restore the checkpoint once, replay the retained
 writes, and match the full applied history.
+Set `MATRIXRAFT_BENCH_CHECKPOINT_TAIL_WRITES` from 0 to 16 to use the same
+number of post-checkpoint writes for either checkpoint type. The default
+is 16 for file-backed checkpoints and 0 for in-memory checkpoints.
 
 ### Running the five-voter benchmark over SSH
 
