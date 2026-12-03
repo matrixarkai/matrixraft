@@ -2819,6 +2819,20 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     }
     let checkpoint = std::env::var_os("MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP").is_some();
     let file_backed = checkpoint && std::env::var_os("MATRIXRAFT_BENCH_FILE_CHECKPOINT").is_some();
+    let retained_tail_writes = if checkpoint {
+        std::env::var("MATRIXRAFT_BENCH_CHECKPOINT_TAIL_WRITES").map_or(
+            if file_backed { 16 } else { 0 },
+            |value| {
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|count| *count <= 16)
+                    .expect("MATRIXRAFT_BENCH_CHECKPOINT_TAIL_WRITES must be between 0 and 16")
+            },
+        )
+    } else {
+        0
+    };
     let checkpoint_writes = expected.len();
     if checkpoint {
         let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT").is_some();
@@ -2831,13 +2845,13 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             reply.checkpoint_bytes.unwrap(),
         );
     }
-    if file_backed {
+    if retained_tail_writes != 0 {
         for (index, voter) in voters.iter().enumerate().skip(1) {
             if index != leader {
                 voter.connection.borrow_mut().take();
             }
         }
-        for round in 0..16 {
+        for round in 0..retained_tail_writes {
             let write = payload(0xa0 + round);
             voters[leader].direct_write(std::slice::from_ref(&write), false);
             expected.push(write);
