@@ -1224,13 +1224,14 @@ File length samples also omit rewrites that replace a file with one of the same
 size. Application database logs and device write amplification require their
 own measurements.
 
-The ignored `three_voter_write_failover_measurements` process test writes 256
-entries before stopping the leader and probes the survivors with a write every
-100 ms until one acknowledges. It times the first successful acknowledgment
-from the stop request, reporting shutdown time and probe attempts separately.
-It then measures client p99 for another 256 writes with two voters available
-and times catch-up from the restart request until the restarted voter reports
-all writes applied. It verifies the full payload history after timing. Set
+The ignored `three_voter_write_failover_measurements` and
+`five_voter_write_failover_measurements` process tests write 256 entries
+before stopping the leader. They probe the survivors with a write every
+100 ms until one acknowledges, and report the time from the stop request to
+that acknowledgment alongside shutdown time and probe attempts. They measure
+client p99 for another 256 writes with one voter down and time catch-up from
+the restart request until that voter reports all writes applied. Both verify
+the full payload history afterward. Set
 `MATRIXRAFT_BENCH_ELECTION_TICK_MS=200` to use 200 ms ticks instead of the
 default 100 ms, with the same nominal 1 s election and 200 ms heartbeat
 intervals.

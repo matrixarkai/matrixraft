@@ -2560,9 +2560,19 @@ fn run_durable_batch(
 #[test]
 #[ignore = "run explicitly to measure three-voter writes around leader failover"]
 fn three_voter_write_failover_measurements() {
+    run_write_failover_measurements(3);
+}
+
+#[test]
+#[ignore = "run explicitly to measure five-voter writes around leader failover"]
+fn five_voter_write_failover_measurements() {
+    run_write_failover_measurements(5);
+}
+
+fn run_write_failover_measurements(count: u64) {
     let root = tempfile::tempdir().unwrap();
-    let start = |id| Voter::start(root.path(), id, 3);
-    let mut voters: Vec<_> = (1..=3).map(start).collect();
+    let start = |id| Voter::start(root.path(), id, count);
+    let mut voters: Vec<_> = (1..=count).map(start).collect();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
 
     let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
@@ -2795,7 +2805,7 @@ fn three_voter_write_failover_measurements() {
     );
     timings.sort_unstable();
     println!(
-        "post_failover_writes={} client_quorum_p99_us={} caught_up_voters=3",
+        "post_failover_writes={} client_quorum_p99_us={} caught_up_voters={count}",
         timings.len(),
         timings[(timings.len() * 99).div_ceil(100) - 1].as_micros(),
     );
