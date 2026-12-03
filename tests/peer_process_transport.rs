@@ -2589,6 +2589,14 @@ fn five_voter_write_failover_measurements() {
 }
 
 fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
+    const POST_FAILOVER_WRITES: usize = 256;
+    let batch_size = std::env::var("MATRIXRAFT_BENCH_FAILOVER_BATCH_SIZE").map_or(1, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|size| (1..=16).contains(size))
+            .expect("MATRIXRAFT_BENCH_FAILOVER_BATCH_SIZE must be between 1 and 16")
+    });
     let root = tempfile::tempdir().unwrap();
     let start = |id| Voter::start(root.path(), id, count);
     let mut voters: Vec<_> = (1..=count).map(start).collect();
@@ -2693,12 +2701,22 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         }
     }
     report_benchmark_boundary("workload", "start");
-    let mut timings = Vec::with_capacity(256);
-    for round in 0..256 {
-        let payload = payload((round as u8).wrapping_add(1));
-        let (measurement, _) = voters[leader].direct_write(std::slice::from_ref(&payload), false);
-        timings.push(measurement);
-        expected.push(payload);
+    let mut timings = Vec::with_capacity(POST_FAILOVER_WRITES.div_ceil(batch_size));
+    for start in (0..POST_FAILOVER_WRITES).step_by(batch_size) {
+        let end = (start + batch_size).min(POST_FAILOVER_WRITES);
+        if end - start == 1 {
+            let entry = payload((start as u8).wrapping_add(1));
+            let (measurement, _) = voters[leader].direct_write(std::slice::from_ref(&entry), false);
+            timings.push(measurement);
+            expected.push(entry);
+        } else {
+            let entries: Vec<_> = (start..end)
+                .map(|round| payload((round as u8).wrapping_add(1)))
+                .collect();
+            let (measurement, _) = voters[leader].direct_write(&entries, false);
+            timings.push(measurement);
+            expected.extend(entries);
+        }
     }
     report_benchmark_boundary("workload", "end");
     if defer_commit {
@@ -2865,8 +2883,11 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     );
     let p99 = report_write_quorum_latency(&mut timings);
     println!(
-        "post_failover_writes={} client_quorum_p99_us={p99} caught_up_voters={count}",
+        "post_failover_batches={} max_batch_size={batch_size}",
         timings.len(),
+    );
+    println!(
+        "post_failover_writes={POST_FAILOVER_WRITES} client_quorum_p99_us={p99} caught_up_voters={count}",
     );
 }
 

@@ -1244,6 +1244,11 @@ commit notifications during the run. The fixture drives a heartbeat before the
 crash and after the timed writes, so it can verify the replicas' applied logs.
 WAL growth and optional allocation samples include that final heartbeat, and
 the replication drain timestamp precedes the stopped voter's restart.
+Set `MATRIXRAFT_BENCH_FAILOVER_BATCH_SIZE` from 1 to 16 to submit distinct
+proposals together after the leader changes. The default is 1. The fixture
+acknowledges each batch after all its proposals commit and reports latency
+per batch. The last batch may be smaller. The first successful write probe
+and the total of 256 post-election writes are independent of batch size.
 
 Set `MATRIXRAFT_BENCH_SNAPSHOT_CATCHUP=1` to checkpoint on the replacement
 leader before restarting the stopped voter. This run requires one snapshot
