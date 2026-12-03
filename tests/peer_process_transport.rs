@@ -691,6 +691,16 @@ fn peer_transport_child() {
     #[cfg(target_os = "linux")]
     let mut lease_store: Option<lease_rocks_fixture::RocksFixture> = None;
     let mut early: Option<EarlyReplication> = None;
+    let mut drop_fragment = if learner_bootstrap && id == 1 {
+        match std::env::var("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE").as_deref() {
+            Ok("reported") => Some(true),
+            Ok("silent") => Some(false),
+            Err(std::env::VarError::NotPresent) => None,
+            _ => panic!("learner fragment failure mode must be reported or silent"),
+        }
+    } else {
+        None
+    };
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
@@ -1026,6 +1036,28 @@ fn peer_transport_child() {
                 let mut acknowledged = !(write || has_handoff_probe);
                 let mut probe_ready_pending = false;
                 loop {
+                    if let Some(report) = drop_fragment {
+                        if let Some(index) = queue.iter().position(|(target, bytes)| {
+                            *target == count && bytes.starts_with(&[8, 6]) && bytes.len() > 1 << 20
+                        }) {
+                            let failed = queue.remove(index).unwrap();
+                            drop_fragment = None;
+                            std::fs::write(root.join("failed-learner-fragment"), []).unwrap();
+                            if report {
+                                let committed = peer.commit_index();
+                                peer.report_unreachable(count).unwrap();
+                                assert!(peer.has_ready());
+                                let retry =
+                                    collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+                                assert!(
+                                    retry.contains(&failed),
+                                    "the failed fragment must retry before another tick"
+                                );
+                                assert_eq!(peer.commit_index(), committed);
+                                queue.extend(retry);
+                            }
+                        }
+                    }
                     if transfer_observed_us.is_none()
                         && transfer_target.is_some_and(|target| peer.leader_id() == Some(target))
                     {
@@ -3349,6 +3381,9 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
         false
     });
     assert!(promoted, "the recovered learner must become a voter");
+    if std::env::var_os("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE").is_some() {
+        assert!(root.path().join("failed-learner-fragment").exists());
+    }
     let finished = Instant::now();
     let promotion_us = finished.duration_since(started).as_micros();
     let add_to_promotion_us = finished.duration_since(add_started).as_micros();

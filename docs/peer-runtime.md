@@ -1370,6 +1370,13 @@ connections between exchanges. Each voter still processes one request at a
 time. The controller drains and closes the connections before its final write
 and restart verification.
 
+To exercise recovery in direct learner mode, use a file-backed checkpoint
+larger than 1 MiB and set `MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE=reported`
+or `silent`. Both options drop the first full fragment at the sender before
+the socket write. The reported case calls `report_unreachable` and checks
+that the identical fragment is available before another tick. The silent case
+waits for the regular retry.
+
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
 `BASELINE_RAFT_NATIVE_VOTER_HOSTS` to the five service hostnames or IPv4 addresses
