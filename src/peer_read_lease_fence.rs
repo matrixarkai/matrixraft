@@ -20,6 +20,8 @@ pub(super) struct Grant {
     hold_nanos: u64,
     #[prost(bool, tag = "6")]
     acknowledgment: bool,
+    #[prost(uint64, repeated, tag = "7")]
+    voters: Vec<u64>,
 }
 
 impl Grant {
@@ -42,6 +44,7 @@ struct Acquisition {
     hold_nanos: u64,
     deadline: Duration,
     grants: BTreeSet<u64>,
+    voters: Vec<u64>,
 }
 
 pub(super) struct Fence {
@@ -130,15 +133,35 @@ impl Fence {
     pub(super) fn take_reply(&mut self) -> Option<PeerPacket> {
         self.reply.take()
     }
+
+    pub(super) fn blocks_membership_change(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| boot_elapsed().map_or(true, |now| now < deadline))
+    }
+
+    pub(super) fn invalidate_acquisition(&mut self) {
+        self.acquisition = None;
+    }
 }
 
 impl DurablePeer {
-    // The first implementation has no lease protocol for changing voter sets.
-    fn fixed_read_lease_voters(&self) -> Result<(), RaftError> {
-        if !self.store.permitted.is_empty() || self.store.witness_identity.is_some() {
-            return Err(invalid("read leases require fixed data voter membership"));
+    fn stable_read_lease_voters(&self) -> Result<Option<Vec<u64>>, RaftError> {
+        if self.store.witness_identity.is_some() {
+            return Ok(None);
         }
-        Ok(())
+        let conf = self
+            .store
+            .initial_state()
+            .map_err(storage_error)?
+            .conf_state;
+        if !conf.voters_outgoing.is_empty()
+            || self.raw.raft.pending_conf_index > self.applied_index()
+        {
+            return Ok(None);
+        }
+        let mut voters = conf.voters;
+        voters.sort_unstable();
+        Ok(Some(voters))
     }
 
     /// Start a lease acquisition and return the grant requests to send to peers.
@@ -147,11 +170,14 @@ impl DurablePeer {
     pub fn begin_read_lease(&mut self, hold: Duration) -> Result<Vec<PeerPacket>, RaftError> {
         self.healthy()?;
         self.membership_recovered()?;
-        self.fixed_read_lease_voters()?;
+        let voters = self
+            .stable_read_lease_voters()?
+            .ok_or_else(|| invalid("read lease requires a stable data voter configuration"))?;
         if !self.is_leader()
             || self.raw.raft.lead_transferee.is_some()
             || self.drain_through.is_some()
             || !self.raw.raft.commit_to_current_term()
+            || self.applied_index() < self.commit_index()
         {
             return Err(invalid(
                 "read lease requires stable current-term leadership",
@@ -162,6 +188,9 @@ impl DurablePeer {
         }
         let term = self.term();
         let node = self.options.node_id;
+        if !voters.contains(&node) {
+            return Err(invalid("read lease leader must be a voter"));
+        }
         let elapsed = boot_elapsed()?;
         let fence = &mut self.read_lease_fence;
         let nonce = fence
@@ -181,10 +210,9 @@ impl DurablePeer {
                 .checked_add(hold / 2)
                 .ok_or_else(|| invalid("read lease deadline exceeds clock bounds"))?,
             grants: BTreeSet::from([node]),
+            voters: voters.clone(),
         });
-        Ok(self
-            .options
-            .voters
+        Ok(voters
             .iter()
             .copied()
             .filter(|&to| to != node)
@@ -196,6 +224,7 @@ impl DurablePeer {
                     nonce,
                     hold_nanos,
                     acknowledgment: false,
+                    voters: voters.clone(),
                 }
                 .packet(self.options.group_id)
             })
@@ -205,7 +234,6 @@ impl DurablePeer {
     /// Return the current applied read fence if the lease still covers this term.
     pub fn read_lease_position(&self) -> Result<Option<LogId>, RaftError> {
         self.healthy()?;
-        self.fixed_read_lease_voters()?;
         let Some(lease) = &self.read_lease_fence.acquisition else {
             return Ok(None);
         };
@@ -216,7 +244,7 @@ impl DurablePeer {
             || self.drain_through.is_some()
             || lease.term != term
             || boot_elapsed()? >= lease.deadline
-            || lease.grants.len() <= self.options.voters.len() / 2
+            || lease.grants.len() <= lease.voters.len() / 2
             || self.applied_index() < index
         {
             return Ok(None);
@@ -225,15 +253,13 @@ impl DurablePeer {
     }
 
     pub(super) fn step_read_lease(&mut self, bytes: &[u8]) -> Result<(), RaftError> {
-        self.fixed_read_lease_voters()?;
-        if bytes.len() > 64 {
+        if bytes.len() > LIMIT {
             return Err(invalid("read lease packet exceeds size limit"));
         }
         let message = Grant::decode(bytes).map_err(invalid)?;
         if message.to != self.options.node_id
             || message.from == message.to
             || message.nonce == 0
-            || !self.options.voters.contains(&message.from)
             || message.hold_nanos < 1_000_000
             || u128::from(message.hold_nanos) > MAX_GRANT.as_nanos()
         {
@@ -248,6 +274,8 @@ impl DurablePeer {
                     if lease.term == message.term
                         && lease.nonce == message.nonce
                         && lease.hold_nanos == message.hold_nanos
+                        && lease.voters == message.voters
+                        && lease.voters.contains(&message.from)
                         && boot_elapsed()? < lease.deadline
                     {
                         lease.grants.insert(message.from);
@@ -257,6 +285,11 @@ impl DurablePeer {
         } else if self.raw.raft.state == StateRole::Follower
             && self.leader_id() == Some(message.from)
             && self.drain_through.is_none()
+            && self.stable_read_lease_voters()?.is_some_and(|voters| {
+                voters == message.voters
+                    && voters.contains(&message.from)
+                    && voters.contains(&message.to)
+            })
             && !self
                 .read_lease_fence
                 .last_granted
