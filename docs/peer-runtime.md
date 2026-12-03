@@ -1168,6 +1168,10 @@ On Linux, set `MATRIXRAFT_BENCH_LEASE_ROCKSDB_LIB` to the absolute path of an
 installed RocksDB shared library to read a seeded key from RocksDB. The
 benchmark opens and seeds the database before timing. With the variable
 unset, reads use the in-memory application value.
+Set `MATRIXRAFT_BENCH_LEASE_HTTP=1` to use the benchmark's HTTP/JSON read
+endpoint. The ignored `external_lease_http_read_measurements` test runs the
+same client against an already seeded endpoint specified as
+`MATRIXRAFT_BENCH_LEASE_HTTP_TARGET=host:port`.
 
 ## Measuring durable writes across local processes
 

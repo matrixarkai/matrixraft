@@ -69,6 +69,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+#[path = "support/lease_http_fixture.rs"]
+mod lease_http_fixture;
+
 #[cfg(target_os = "linux")]
 #[path = "support/lease_rocks_fixture.rs"]
 mod lease_rocks_fixture;
@@ -582,10 +585,19 @@ fn peer_transport_child() {
     let mut lease_store: Option<lease_rocks_fixture::RocksFixture> = None;
     let mut early: Option<EarlyReplication> = None;
     let mut unavailable = None;
+    let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     for connection in listener.incoming() {
         let mut stream = connection.unwrap();
         configure_stream(&stream);
-        while let Some(mut frame) = receive_frame(&mut stream) {
+        loop {
+            let http = lease_http && lease_http_fixture::is_request(&stream);
+            let mut frame = if http {
+                Vec::new()
+            } else if let Some(frame) = receive_frame(&mut stream) {
+                frame
+            } else {
+                break;
+            };
             let binary = matches!(
                 frame.first(),
                 Some(
@@ -599,7 +611,10 @@ fn peer_transport_child() {
                         | &BINARY_DRAIN_DIRECT_REPLIES
                 )
             );
-            let request = if binary {
+            let request = if http {
+                lease_http_fixture::receive_request(&mut stream);
+                Request::ReadLease
+            } else if binary {
                 match frame.remove(0) {
                     BINARY_PROPOSE => Request::Propose(frame),
                     BINARY_STEP => Request::Step(frame),
@@ -722,7 +737,11 @@ fn peer_transport_child() {
                         (Some(store), false) => store.read(&mut buffer),
                         _ => value,
                     };
-                    send_frame(&mut stream, None, value);
+                    if http {
+                        lease_http_fixture::send_response(&mut stream, value);
+                    } else {
+                        send_frame(&mut stream, None, value);
+                    }
                     continue;
                 }
                 #[cfg(target_os = "linux")]
@@ -2667,9 +2686,11 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
 #[test]
 #[ignore = "run explicitly to measure three-voter lease reads"]
 fn three_voter_read_lease_measurements() {
-    const VALUE: &[u8] = b"committed-value";
+    use lease_http_fixture::VALUE;
+
     const READS: usize = 512;
     let sustained = std::env::var_os("MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS").is_some();
+    let http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let directory = tempfile::tempdir().unwrap();
     let voters: Vec<_> = (1..=3)
         .map(|id| Voter::start(directory.path(), id, 3))
@@ -2693,7 +2714,13 @@ fn three_voter_read_lease_measurements() {
             .collect::<Vec<_>>()
     };
     let before = wal_sizes();
-    let read = || leader.read_lease_value();
+    let read = || {
+        if http {
+            leader.with_connection(lease_http_fixture::read)
+        } else {
+            leader.read_lease_value()
+        }
+    };
     assert!(read().is_empty());
     let acquisition = Instant::now();
     let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
@@ -2775,11 +2802,41 @@ fn three_voter_read_lease_measurements() {
     assert!(read().is_empty(), "an expired lease must not serve reads");
     timings.sort_unstable();
     println!(
-        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb}",
+        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http}",
         timings[(READS - 1) / 2].as_micros(),
         timings[(READS * 99).div_ceil(100) - 1].as_micros(),
         traffic.packets,
         traffic.encoded_bytes,
+    );
+}
+
+#[test]
+#[ignore = "run explicitly against a seeded HTTP lease endpoint"]
+fn external_lease_http_read_measurements() {
+    const READS: usize = 512;
+    let target = std::env::var("MATRIXRAFT_BENCH_LEASE_HTTP_TARGET").unwrap();
+    let mut stream = connect(&target);
+    assert_eq!(
+        lease_http_fixture::read(&mut stream),
+        lease_http_fixture::VALUE
+    );
+    let mut timings = Vec::with_capacity(READS);
+    let started = Instant::now();
+    report_benchmark_boundary("workload", "start");
+    for index in 0..READS {
+        let scheduled = started + Duration::from_millis(index as u64 * 2);
+        std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+        let before = Instant::now();
+        let value = lease_http_fixture::read(&mut stream);
+        timings.push(before.elapsed());
+        assert_eq!(value, lease_http_fixture::VALUE);
+    }
+    report_benchmark_boundary("workload", "end");
+    timings.sort_unstable();
+    println!(
+        "http_reads={READS} read_p50_us={} read_p99_us={}",
+        timings[(READS - 1) / 2].as_micros(),
+        timings[(READS * 99).div_ceil(100) - 1].as_micros(),
     );
 }
 
