@@ -1142,6 +1142,16 @@ impl Voter {
         self.direct_control(BINARY_DIRECT_TICK)
     }
 
+    fn direct_heartbeat(&self) -> ReplicationTraffic {
+        let mut traffic = ReplicationTraffic::default();
+        for _ in 0..200 / election_tick_millis() {
+            let tick = self.direct_tick();
+            traffic.packets += tick.packets;
+            traffic.encoded_bytes += tick.encoded_bytes;
+        }
+        traffic
+    }
+
     fn direct_control(&self, command: u8) -> ReplicationTraffic {
         let reply = self.with_connection(|stream| exchange_binary(stream, command, &[]));
         assert!(reply.packets.is_empty());
@@ -2040,10 +2050,10 @@ fn run_durable_batch(
             voter.connection.borrow_mut().take();
         }
         // Open the replication connections before measuring steady-state writes.
-        let packets: usize = (0..200 / election_tick_millis())
-            .map(|_| voters[0].direct_tick().packets)
-            .sum();
-        assert!(packets > 0, "warmup heartbeat did not reach the followers");
+        assert!(
+            voters[0].direct_heartbeat().packets > 0,
+            "warmup heartbeat did not reach the followers"
+        );
     }
     let remote_allocations = std::env::var_os("MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS").is_some();
     if remote_allocations {
@@ -2092,18 +2102,20 @@ fn run_durable_batch(
     }
     let workload_elapsed = workload_start.elapsed();
     report_benchmark_boundary("workload", "end");
-    if direct && std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES").is_some() {
-        let drained = voters[0].direct_control(BINARY_DRAIN_DIRECT_REPLIES);
-        traffic.packets += drained.packets;
-        traffic.encoded_bytes += drained.encoded_bytes;
-        if std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some() {
-            for _ in 0..200 / election_tick_millis() {
-                let heartbeat = voters[0].direct_tick();
-                traffic.packets += heartbeat.packets;
-                traffic.encoded_bytes += heartbeat.encoded_bytes;
-            }
+    if direct {
+        let overlap = std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES").is_some();
+        let defer = std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some();
+        if overlap || defer {
+            let drained = if defer {
+                // The heartbeat exchange also drains any pending worker replies.
+                voters[0].direct_heartbeat()
+            } else {
+                voters[0].direct_control(BINARY_DRAIN_DIRECT_REPLIES)
+            };
+            traffic.packets += drained.packets;
+            traffic.encoded_bytes += drained.encoded_bytes;
+            report_benchmark_boundary("replication_drain", "end");
         }
-        report_benchmark_boundary("replication_drain", "end");
     }
     if let Some(paths) = process_counters {
         for path in &paths {
@@ -2965,6 +2977,16 @@ fn five_voter_leader_transfer_measurements() {
         leader = target;
     }
     report_benchmark_boundary("workload", "end");
+    if std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some() {
+        for (index, voter) in voters.iter().enumerate() {
+            if index != leader {
+                voter.connection.borrow_mut().take();
+            }
+        }
+        voters[leader].direct_heartbeat();
+        voters[leader].request(Request::CloseDirectPeers);
+        report_benchmark_boundary("replication_drain", "end");
+    }
     let mut totals = PeerAllocations::default();
     let mut wal_after = 0;
     for voter in &voters {
