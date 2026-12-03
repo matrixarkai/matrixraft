@@ -1621,7 +1621,8 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        let zeros = vec![0u8; 1 << 20];
+        static ZERO_BUFFER: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
+        let zeros = ZERO_BUFFER.get_or_init(|| vec![0; 1 << 20].into_boxed_slice());
         let mut at = from;
         while at < to {
             let want = ((to - at) as usize).min(zeros.len());
