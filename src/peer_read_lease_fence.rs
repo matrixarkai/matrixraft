@@ -146,9 +146,6 @@ impl Fence {
 
 impl DurablePeer {
     fn stable_read_lease_voters(&self) -> Result<Option<Vec<u64>>, RaftError> {
-        if self.store.witness_identity.is_some() {
-            return Ok(None);
-        }
         let conf = self
             .store
             .initial_state()
@@ -172,8 +169,9 @@ impl DurablePeer {
         self.membership_recovered()?;
         let voters = self
             .stable_read_lease_voters()?
-            .ok_or_else(|| invalid("read lease requires a stable data voter configuration"))?;
+            .ok_or_else(|| invalid("read lease requires a stable voter configuration"))?;
         if !self.is_leader()
+            || self.local_witness()
             || self.raw.raft.lead_transferee.is_some()
             || self.drain_through.is_some()
             || !self.raw.raft.commit_to_current_term()
@@ -212,7 +210,7 @@ impl DurablePeer {
             grants: BTreeSet::from([node]),
             voters: voters.clone(),
         });
-        Ok(voters
+        let mut packets: Vec<_> = voters
             .iter()
             .copied()
             .filter(|&to| to != node)
@@ -228,7 +226,9 @@ impl DurablePeer {
                 }
                 .packet(self.options.group_id)
             })
-            .collect())
+            .collect();
+        self.wrap_witness_packets(&mut packets)?;
+        Ok(packets)
     }
 
     /// Return the current applied read fence if the lease still covers this term.
@@ -284,6 +284,7 @@ impl DurablePeer {
             }
         } else if self.raw.raft.state == StateRole::Follower
             && self.leader_id() == Some(message.from)
+            && !self.witness_node(message.from)
             && self.drain_through.is_none()
             && self.stable_read_lease_voters()?.is_some_and(|voters| {
                 voters == message.voters
@@ -303,15 +304,15 @@ impl DurablePeer {
             )?
         {
             self.read_lease_fence.last_granted = Some((message.term, message.from, message.nonce));
-            self.read_lease_fence.reply = Some(
-                Grant {
-                    from: message.to,
-                    to: message.from,
-                    acknowledgment: true,
-                    ..message
-                }
-                .packet(self.options.group_id),
-            );
+            let mut reply = Grant {
+                from: message.to,
+                to: message.from,
+                acknowledgment: true,
+                ..message
+            }
+            .packet(self.options.group_id);
+            self.wrap_witness_packets(std::slice::from_mut(&mut reply))?;
+            self.read_lease_fence.reply = Some(reply);
         }
         Ok(())
     }

@@ -1129,6 +1129,35 @@ checkpoint has rewritten each affected WAL in the existing format.
 Set `MATRIXRAFT_BENCH_COMPACT_WATERMARKS=1` to enable compact records in the
 five-voter SSH write benchmark and the two-quorum comparison.
 
+## Durable read leases
+
+Linux hosts with suspend-aware elapsed clocks can opt into read leases by
+calling `DurablePeer::begin_read_lease`. Use this only when each voter's
+elapsed clock rate stays within 25% of real time, including during host or
+virtual machine pauses. Hosts without that guarantee can use `begin_read`
+for fresh quorum confirmation.
+
+Send the returned grant packets and drive normal Ready processing and replies.
+Call `read_lease_position` for each read. A returned position means the
+current-term lease has matching durable grants from a majority and the local
+application has reached the commit position. Read an application view at or
+beyond that position. If the method returns no position, use a fresh quorum
+read or retry acquisition. Requests allow holds from 1 millisecond to 1 second.
+The leader deadline is half the requested hold from the start of acquisition.
+
+Only data leaders serve lease reads. A voting witness can grant the election
+fence. A nonvoting witness or learner cannot count toward the grant quorum.
+Joint configurations use fresh quorum reads. A leader waits for its local
+grant to expire before proposing a membership change. The granting voters
+also defer competing votes and forced campaigns until their grants expire.
+
+The first grant syncs a marker beside each granting peer's WAL. Keep the marker
+with the WAL on restart or when moving storage. On reopen, the peer observes a
+one-second election quarantine before granting again. Quiesce any lease
+users and let outstanding grants expire before moving to a runtime that
+does not understand the marker or grant packets. Upgrade the voters before
+enabling host-side acquisition.
+
 ## Measuring durable writes across local processes
 
 To inspect durable writes across separate local processes, run:

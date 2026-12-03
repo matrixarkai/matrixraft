@@ -38,9 +38,9 @@ fn wrap(
     bytes: &mut Vec<u8>,
 ) -> Result<(), RaftError> {
     if bytes.first() != Some(&8)
-        || !bytes
-            .get(1)
-            .is_some_and(|version| (1..=7).contains(version))
+        || !bytes.get(1).is_some_and(|version| {
+            (1..=7).contains(version) || u32::from(*version) == read_lease_fence::PACKET_VERSION
+        })
     {
         return Err(invalid("unsupported witness packet protocol"));
     }
@@ -151,7 +151,9 @@ impl DurablePeer {
         tail = &tail[1..];
         let protocol =
             take_canonical_varint(&mut tail).ok_or_else(|| invalid("invalid witness protocol"))?;
-        if !(1..=7).contains(&protocol) || tail.first() != Some(&0x10) {
+        if (!(1..=7).contains(&protocol) && protocol != u64::from(read_lease_fence::PACKET_VERSION))
+            || tail.first() != Some(&0x10)
+        {
             return Err(invalid("invalid witness protocol"));
         }
         tail = &tail[1..];
@@ -591,6 +593,37 @@ mod tests {
             );
             assert!(peer.membership().learners.is_empty());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn only_consensus_voting_witnesses_grant_read_leases() {
+        let (_directory, mut peers) = group(&[3], PeerTuning::default());
+        let mut state = State::default();
+        elect(&mut peers, &mut state);
+        let hold = Duration::from_secs(1);
+        let requests = peers[0].begin_read_lease(hold).unwrap();
+        assert!(peers[0].read_lease_position().unwrap().is_none());
+        let request = requests
+            .into_iter()
+            .find(|request| request.to == 3)
+            .unwrap();
+        peers[2].step_owned(request.bytes).unwrap();
+        drive(&mut peers, &mut state, None);
+        assert!(peers[0].read_lease_position().unwrap().is_some());
+        assert!(peers[2].read_lease_position().unwrap().is_none());
+        assert!(peers[2].begin_read_lease(hold).is_err());
+        assert!(state.applied[&3].is_empty());
+
+        std::thread::sleep(hold);
+        voting(&mut peers, &mut state, 0, false);
+        let requests = peers[0].begin_read_lease(hold).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].to, 2);
+        assert!(peers[0].read_lease_position().unwrap().is_none());
+        peers[1].step(&requests[0].bytes).unwrap();
+        drive(&mut peers, &mut state, None);
+        assert!(peers[0].read_lease_position().unwrap().is_some());
     }
 
     #[test]
