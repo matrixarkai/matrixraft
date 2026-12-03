@@ -315,6 +315,10 @@ fn connect(address: &str) -> TcpStream {
 
 fn exchange_binary(stream: &mut TcpStream, tag: u8, bytes: &[u8]) -> PacketReply {
     send_frame(stream, Some(tag), bytes);
+    receive_binary_reply(stream)
+}
+
+fn receive_binary_reply(stream: &mut TcpStream) -> PacketReply {
     let frame = receive_frame(stream).expect("voter closed before binary reply");
     prost::Message::decode(frame.as_slice()).unwrap()
 }
@@ -414,6 +418,7 @@ impl EarlyReplication {
         count: u64,
         peer: &mut DurablePeer,
         early: bool,
+        pipeline: bool,
         unavailable: Option<u64>,
     ) -> Self {
         let (complete, receive) = mpsc::channel();
@@ -424,6 +429,30 @@ impl EarlyReplication {
             let complete = complete.clone();
             let root = root.to_owned();
             workers.push(std::thread::spawn(move || {
+                if pipeline {
+                    // Replies stay in request order on each follower connection.
+                    let mut work = work.into_iter();
+                    let Some(first) = work.next() else {
+                        return;
+                    };
+                    let mut writer = connect(&voter_address(&root, to));
+                    let mut reader = writer.try_clone().unwrap();
+                    let (sent, replies) = mpsc::channel();
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            for bytes in replies {
+                                let reply = receive_binary_reply(&mut reader);
+                                complete.send((bytes, reply)).unwrap();
+                            }
+                        });
+                        for packet in std::iter::once(first).chain(work) {
+                            send_frame(&mut writer, Some(BINARY_STEP), &packet.bytes);
+                            sent.send(packet.bytes.len()).unwrap();
+                        }
+                        drop(sent);
+                    });
+                    return;
+                }
                 let mut connection = None;
                 for packet in work {
                     let stream =
@@ -682,13 +711,14 @@ fn peer_transport_child() {
                 let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
                 let deferred_parallel =
                     std::env::var_os("MATRIXRAFT_BENCH_DEFERRED_PARALLEL").is_some();
-                if early_send || deferred_parallel {
+                if early_send || deferred_parallel || fresh_http {
                     early = Some(EarlyReplication::start(
                         root,
                         id,
                         count,
                         &mut peer,
                         early_send,
+                        fresh_http,
                         unavailable,
                     ));
                 }
@@ -961,8 +991,9 @@ fn peer_transport_child() {
                         worker.pending.load(Ordering::Relaxed) > 0
                             && queue.front().is_none_or(|(to, _)| *to != id)
                     }) {
-                        let (bytes, reply) = if overlap_replies
-                            && acknowledged
+                        // After confirmation, leave bounded work for the next request.
+                        let (bytes, reply) = if ((overlap_replies && acknowledged)
+                            || (http && direct_read && read_quorum_us.is_some()))
                             && worker.pending.load(Ordering::Relaxed) <= count as usize * 4
                         {
                             match worker.receive.try_recv() {
@@ -2803,6 +2834,10 @@ fn three_voter_read_lease_measurements() {
         assert_eq!(value, VALUE);
     }
     report_benchmark_boundary("workload", "end");
+    if fresh {
+        leader.request(Request::DrainDirectReplies);
+        report_benchmark_boundary("replication_drain", "end");
+    }
     if sustained || fresh {
         leader.request(Request::CloseDirectPeers);
     }
