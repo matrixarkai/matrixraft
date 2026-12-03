@@ -76,8 +76,8 @@ impl SharedWalDurability {
         self.barriers.load(Ordering::Relaxed)
     }
 
-    pub(super) fn check_file(&self, file: &File) -> Result<(), RaftError> {
-        if file.metadata().map_err(storage_error)?.dev() != self.device {
+    pub(super) fn check_device(&self, device: u64) -> Result<(), RaftError> {
+        if device != self.device {
             return Err(super::invalid("peer WAL is on a different filesystem"));
         }
         Ok(())
