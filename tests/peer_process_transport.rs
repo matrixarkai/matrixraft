@@ -167,6 +167,8 @@ struct Reply {
     allocations: Option<PeerAllocations>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logical_wal_bytes: Option<u64>,
+    wal_barriers: Option<u64>,
+    wal_records: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     applied_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1242,6 +1244,8 @@ fn peer_transport_child() {
                     },
                     allocations: measured_allocations.or(inspect.then_some(peer_allocations)),
                     logical_wal_bytes: inspect.then(|| peer.persisted_wal_bytes().unwrap()),
+                    wal_barriers: inspect.then(|| peer.persisted_wal_barriers().unwrap()),
+                    wal_records: inspect.then(|| peer.persisted_wal_records().unwrap()),
                     applied_count: inspect_count.then_some(applied.len()),
                     snapshot_restores: inspect.then_some(snapshot_restores),
                     checkpoint_bytes,
@@ -1417,6 +1421,8 @@ impl Voter {
                         membership: None,
                         allocations: None,
                         logical_wal_bytes: None,
+                        wal_barriers: None,
+                        wal_records: None,
                         applied_count: None,
                         snapshot_restores: None,
                         checkpoint_bytes: None,
@@ -2669,7 +2675,14 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let remote_allocations = std::env::var_os("MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS").is_some();
     let before: Vec<_> = voters[1..]
         .iter()
-        .map(|voter| voter.request(Request::Inspect).logical_wal_bytes.unwrap())
+        .map(|voter| {
+            let reply = voter.request(Request::Inspect);
+            (
+                reply.logical_wal_bytes.unwrap(),
+                reply.wal_barriers.unwrap(),
+                reply.wal_records.unwrap(),
+            )
+        })
         .collect();
     for (index, voter) in voters.iter().enumerate().skip(1) {
         if remote_allocations {
@@ -2695,7 +2708,9 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     voters[leader].request(Request::CloseDirectPeers);
     let mut allocations = PeerAllocations::default();
     let mut wal_growth = 0;
-    for (voter, prior) in voters[1..].iter().zip(before) {
+    let mut wal_barriers = 0;
+    let mut wal_records = 0;
+    for (voter, (bytes_before, barriers_before, records_before)) in voters[1..].iter().zip(before) {
         if remote_allocations {
             let sample = voter
                 .request(Request::StopProcessAllocations)
@@ -2705,10 +2720,13 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             allocations.requested_bytes += sample.requested_bytes;
         }
         let inspected = voter.request(Request::Inspect);
-        wal_growth += inspected.logical_wal_bytes.unwrap() - prior;
+        wal_growth += inspected.logical_wal_bytes.unwrap() - bytes_before;
+        wal_barriers += inspected.wal_barriers.unwrap() - barriers_before;
+        wal_records += inspected.wal_records.unwrap() - records_before;
         assert_eq!(inspected.applied, expected);
     }
     println!("post_failover_wal_growth_bytes={wal_growth}");
+    println!("post_failover_wal_barriers={wal_barriers} post_failover_wal_records={wal_records}");
     if remote_allocations {
         assert!(allocations.calls > 0);
         println!(
