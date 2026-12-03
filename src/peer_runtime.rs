@@ -14,7 +14,7 @@ use raft_core::{
         ConfState, Entry, EntryType, HardState, Message, MessageType, Snapshot, SnapshotMetadata,
     },
     storage::MemStorage,
-    Config, RawNode, ReadOnlyOption, StateRole, Storage,
+    Config, ProgressState, RawNode, ReadOnlyOption, StateRole, Storage,
 };
 use std::{
     cell::Cell,
@@ -3974,7 +3974,7 @@ impl DurablePeer {
         // one entry. Reserve room for its entry metadata and a larger commit
         // index in addition to the payload and context.
         let added_bytes = payload.len() + context.len() + 64;
-        let batch = !raft.msgs.is_empty()
+        let fits_queued_appends = !raft.msgs.is_empty()
             && raft.msgs.iter().all(|message| {
                 message.get_msg_type() == MessageType::MsgAppend
                     && message.term == raft.term
@@ -3982,12 +3982,31 @@ impl DurablePeer {
                         .entries
                         .last()
                         .is_some_and(|entry| entry.index == before)
-                    && raft
-                        .prs()
-                        .get(message.to)
-                        .is_some_and(|progress| progress.next_idx.checked_sub(1) == Some(before))
                     && message.encoded_len() + added_bytes <= self.append_batch_limit
             });
+        // The initial append pauses each follower in Probe. Its packets are
+        // still local, so extend the unsent election append without opening a
+        // second probe or changing follower progress.
+        let extend_election_append = fits_queued_appends
+            && raft.msgs.iter().all(|message| {
+                message.entries.last().is_some_and(|entry| {
+                    entry.term == raft.term
+                        && entry.get_entry_type() == EntryType::EntryNormal
+                        && entry.data.is_empty()
+                }) && raft.prs().get(message.to).is_some_and(|progress| {
+                    progress.state == ProgressState::Probe
+                        && progress.is_paused()
+                        && progress.next_idx.checked_sub(1) == Some(message.index)
+                })
+            });
+        let batch = fits_queued_appends
+            && !extend_election_append
+            && raft.msgs.iter().all(|message| {
+                raft.prs()
+                    .get(message.to)
+                    .is_some_and(|progress| progress.next_idx.checked_sub(1) == Some(before))
+            });
+        let queued_appends = raft.msgs.len();
         if batch {
             raft.set_batch_append(true);
         }
@@ -4000,8 +4019,16 @@ impl DurablePeer {
         if index == before {
             return Err(invalid("peer proposal was not admitted"));
         }
-        let unstable = self.raw.raft.raft_log.unstable_entries();
-        self.store.cache.admit(&unstable[unstable.len() - 1..]);
+        let raft = &mut self.raw.raft;
+        let unstable = raft.raft_log.unstable_entries();
+        let admitted = &unstable[unstable.len() - 1..];
+        self.store.cache.admit(admitted);
+        if extend_election_append {
+            let entry = admitted[0].clone();
+            for message in &mut raft.msgs[..queued_appends] {
+                message.entries.push(entry.clone());
+            }
+        }
         Ok(LogId {
             term: self.raw.raft.term,
             index,
@@ -8186,6 +8213,12 @@ mod tests {
 
     /// Elect node 1 leader of a three-voter group by granting its votes from node 2.
     fn elected_leader(path: PathBuf) -> DurablePeer {
+        let mut peer = leader_with_pending_election_append(path);
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        peer
+    }
+
+    fn leader_with_pending_election_append(path: PathBuf) -> DurablePeer {
         let mut config = options(path);
         config.voters = vec![1, 2, 3];
         let mut peer = DurablePeer::open(config).unwrap();
@@ -8205,10 +8238,10 @@ mod tests {
                 ..Default::default()
             };
             peer.step(&encode_packet(1, &grant).unwrap()).unwrap();
-            peer.process_ready(|_, _| Ok(())).unwrap();
             if peer.raw.raft.state == raft_core::StateRole::Leader {
                 return peer;
             }
+            peer.process_ready(|_, _| Ok(())).unwrap();
         }
         panic!("node 1 must win the election");
     }
@@ -8224,6 +8257,32 @@ mod tests {
             ..Default::default()
         };
         peer.step(&encode_packet(1, &ack).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn first_proposal_shares_the_unsent_election_append() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut peer = leader_with_pending_election_append(directory.path().join("peer.wal"));
+        let proposal = peer.propose(vec![7; 64]).unwrap();
+        assert_eq!(peer.raw.raft.msgs.len(), 2);
+        for append in &peer.raw.raft.msgs {
+            assert_eq!(append.get_msg_type(), MessageType::MsgAppend);
+            assert_eq!(append.entries.len(), 2);
+            assert!(append.entries[0].data.is_empty());
+            assert_eq!(append.entries[1].index, proposal.index);
+            assert_eq!(append.entries[1].data.as_slice(), &[7; 64]);
+        }
+        let packets = peer.process_ready(|_, _| Ok(())).unwrap();
+        assert_eq!(packets.len(), 2);
+        let mut applied = Vec::new();
+        acknowledge(&mut peer, 2, proposal.index);
+        peer.process_ready(|_, payload| {
+            applied.extend_from_slice(payload);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(applied, vec![7; 64]);
     }
 
     #[test]
