@@ -1234,6 +1234,11 @@ The write workload reports completed proposals per second across the entire
 submission loop, including each exchange's remaining replication after quorum
 confirmation. This rate excludes voter startup, connection warmup, and recovery
 verification.
+With parallel dispatch enabled, set `MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES=1`
+to carry a bounded number of pending voter replies between write sets. The
+mode uses one inflight append per voter to match the benchmark's request/reply
+workers. The submission rate ends before the final drain. Replication and allocation totals
+include the drain, and the benchmark still verifies every voter after restart.
 
 Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
 direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
