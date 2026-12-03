@@ -28,6 +28,9 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
+
+#[cfg(target_os = "linux")]
 #[path = "peer_shared_durability.rs"]
 mod shared_durability;
 #[cfg(target_os = "linux")]
@@ -1667,6 +1670,8 @@ struct Journal {
     reserve_chunk: u64,
     permitted: Vec<u64>,
     file: File,
+    #[cfg(target_os = "linux")]
+    file_device: u64,
     _lock: Arc<File>,
     /// The LOGICAL length of the log: where the next record goes. In a zero-tail journal the
     /// file is longer than this, and nothing keyed to the log's size may use the file's length.
@@ -1739,7 +1744,8 @@ impl Journal {
             .open(path)
             .map_err(storage_error)?;
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
-        let length = file.metadata().map_err(storage_error)?.len();
+        let metadata = file.metadata().map_err(storage_error)?;
+        let length = metadata.len();
         if existed && length == 0 {
             return Err(storage_error("existing peer WAL is empty"));
         }
@@ -1963,6 +1969,8 @@ impl Journal {
             witness_identity: store.witness_identity.clone(),
             permitted: store.permitted.clone(),
             file,
+            #[cfg(target_os = "linux")]
+            file_device: metadata.dev(),
             _lock: Arc::new(lock),
             length: offset,
             barriers: 0,
@@ -2018,6 +2026,8 @@ impl Journal {
             shared_durability: self.shared_durability.clone(),
             witness_identity: self.witness_identity.clone(),
             permitted: self.permitted.clone(),
+            #[cfg(target_os = "linux")]
+            file_device: file.metadata().map_err(storage_error)?.dev(),
             file,
             length: 0,
             _lock: Arc::clone(&self._lock),
@@ -2033,7 +2043,7 @@ impl Journal {
         };
         #[cfg(target_os = "linux")]
         if let Some(shared) = &replacement.shared_durability {
-            shared.check_file(&replacement.file)?;
+            shared.check_device(replacement.file_device)?;
         }
         let mut record_buffer = Vec::new();
         let mut floor_state = hs.clone();
@@ -2987,7 +2997,7 @@ impl DurablePeer {
         &mut self,
         coordinator: Arc<SharedWalDurability>,
     ) -> Result<(), RaftError> {
-        coordinator.check_file(&self.journal.file)?;
+        coordinator.check_device(self.journal.file_device)?;
         self.journal.shared_durability = Some(coordinator);
         Ok(())
     }
@@ -3023,7 +3033,7 @@ impl DurablePeer {
             return Err(invalid("peer group exceeds the shared WAL batch capacity"));
         }
         for peer in peers.iter() {
-            coordinator.check_file(&peer.journal.file)?;
+            coordinator.check_device(peer.journal.file_device)?;
             if peer.apply_pipeline.is_some() {
                 return Err(invalid("group processing requires synchronous application"));
             }
@@ -5436,7 +5446,7 @@ impl DurablePeer {
                 signal,
             }) => {
                 #[cfg(target_os = "linux")]
-                coordinator.check_file(&self.journal.file)?;
+                coordinator.check_device(self.journal.file_device)?;
                 self.journal.barriers = self.journal.barriers.saturating_add(1);
                 match poll_fn(|_| signal.take().map_or(Poll::Pending, Poll::Ready)).await {
                     ReadyBarrierResume::GroupSynced(result) => result,
