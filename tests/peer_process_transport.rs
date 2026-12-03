@@ -2332,6 +2332,21 @@ fn run_durable_batch(
     }
     exchange_times.sort_unstable();
     if direct {
+        println!(
+            "first_client_quorum_us={}",
+            commit_times[0].client_time.as_micros()
+        );
+        let mut values = Vec::with_capacity(commit_times.len());
+        values.extend(commit_times[1..].iter().map(|m| m.client_time.as_micros()));
+        if !values.is_empty() {
+            values.sort_unstable();
+            println!(
+                "subsequent_client_quorum_samples={} subsequent_client_quorum_p50_us={} subsequent_client_quorum_p99_us={}",
+                values.len(),
+                values[(values.len() - 1) / 2],
+                values[(values.len() * 99).div_ceil(100) - 1],
+            );
+        }
         commit_times.sort_unstable_by_key(|sample| sample.client_time);
         let p50 = &commit_times[(commit_times.len() - 1) / 2];
         let p99 = &commit_times[(commit_times.len() * 99).div_ceil(100) - 1];
@@ -2353,7 +2368,6 @@ fn run_durable_batch(
                 )
             }),
         ];
-        let mut values = Vec::with_capacity(commit_times.len());
         for (phase, read) in phases {
             values.clear();
             values.extend(commit_times.iter().map(read));
