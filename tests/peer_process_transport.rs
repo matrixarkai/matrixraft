@@ -82,6 +82,8 @@ enum Request {
     },
     BeginReads(usize),
     BeginReadLease,
+    PrepareLeaseRenewal,
+    DispatchLeaseRenewal,
     ReadLease,
     DirectReads(usize),
     PollReads(Vec<u64>),
@@ -569,6 +571,7 @@ fn peer_transport_child() {
     let mut applied = Vec::new();
     let mut peer_allocations = PeerAllocations::default();
     let mut outbound = BTreeMap::new();
+    let mut queued_lease_grants: Option<Vec<PeerPacket>> = None;
     let mut early: Option<EarlyReplication> = None;
     let mut unavailable = None;
     for connection in listener.incoming() {
@@ -639,6 +642,7 @@ fn peer_transport_child() {
                     &request,
                     Request::DirectTick
                         | Request::DrainDirectReplies
+                        | Request::DispatchLeaseRenewal
                         | Request::TransferLeader { direct: true, .. }
                         | Request::DriveTransfer { .. }
                 );
@@ -680,6 +684,19 @@ fn peer_transport_child() {
                     lease_requests = peer
                         .begin_read_lease(Duration::from_secs(1))
                         .unwrap()
+                        .into_iter()
+                        .map(|packet| (packet.to, packet.bytes))
+                        .collect();
+                }
+                Request::PrepareLeaseRenewal => {
+                    assert!(queued_lease_grants.is_none());
+                    queued_lease_grants =
+                        Some(peer.begin_read_lease(Duration::from_secs(1)).unwrap());
+                }
+                Request::DispatchLeaseRenewal => {
+                    lease_requests = queued_lease_grants
+                        .take()
+                        .expect("lease renewal was never prepared")
                         .into_iter()
                         .map(|packet| (packet.to, packet.bytes))
                         .collect();
@@ -2627,6 +2644,7 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
 fn three_voter_read_lease_measurements() {
     const VALUE: &[u8] = b"committed-value";
     const READS: usize = 512;
+    let sustained = std::env::var_os("MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS").is_some();
     let directory = tempfile::tempdir().unwrap();
     let voters: Vec<_> = (1..=3)
         .map(|id| Voter::start(directory.path(), id, 3))
@@ -2657,15 +2675,55 @@ fn three_voter_read_lease_measurements() {
             voter.request(Request::StartProcessAllocations);
         }
     }
+    if sustained {
+        for voter in &voters[1..] {
+            voter.connection.borrow_mut().take();
+        }
+    }
     let mut timings = Vec::with_capacity(READS);
+    let mut renewal_pending = false;
+    let mut renewal_traffic = ReplicationTraffic::default();
+    let mut renewals = 0;
+    let mut reads_during_renewal = 0;
+    let workload_start = Instant::now();
     report_benchmark_boundary("workload", "start");
-    for _ in 0..READS {
+    for index in 0..READS {
+        if sustained {
+            let scheduled = workload_start + Duration::from_millis(index as u64 * 2);
+            std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
+            if (100..=400).contains(&index) && index % 100 == 0 {
+                assert!(leader
+                    .request(Request::PrepareLeaseRenewal)
+                    .packets
+                    .is_empty());
+                renewal_pending = true;
+            }
+            if index % 100 == 25 && renewal_pending {
+                let reply = leader.request(Request::DispatchLeaseRenewal);
+                let (packets, bytes) = reply.direct_traffic.unwrap();
+                assert!(reply.packets.is_empty());
+                renewal_traffic.packets += packets;
+                renewal_traffic.encoded_bytes += bytes;
+                renewals += 1;
+                renewal_pending = false;
+            }
+            reads_during_renewal += usize::from(renewal_pending);
+        }
         let start = Instant::now();
         let value = read();
         timings.push(start.elapsed());
         assert_eq!(value, VALUE);
     }
     report_benchmark_boundary("workload", "end");
+    if sustained {
+        leader.request(Request::CloseDirectPeers);
+        assert_eq!(renewals, 4);
+        assert_eq!(reads_during_renewal, 100);
+        println!(
+            "lease_renewals={renewals} reads_during_renewal={reads_during_renewal} renewal_packets={} renewal_bytes={}",
+            renewal_traffic.packets, renewal_traffic.encoded_bytes,
+        );
+    }
     if measure_allocations {
         let mut totals = PeerAllocations::default();
         for voter in &voters {
