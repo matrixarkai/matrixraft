@@ -194,7 +194,10 @@ local transport observation to the core. It can reset a full optimistic append
 window to probing. Continue normal inputs and Ready processing to obtain retry
 packets; the report itself never acknowledges data, commits an entry, or changes
 membership. Targets must be other committed voters or learners. Repeated reports
-are allowed, and network-injected unreachable messages remain unsupported.
+are allowed, and network-injected unreachable messages remain unsupported. An
+active checkpoint transfer can retry its current fragment on the next Ready
+pass, subject to the send quota. Its acknowledged offset and idle expiry carry
+over.
 
 `set_automatic_elections(false)` suppresses timeout-driven campaigns locally.
 It does not suppress voting, replication, explicit `campaign`, or transfer-driven
