@@ -2645,14 +2645,22 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let probe_interval = Duration::from_millis(100);
     let probe = payload(0x5a);
     let mut attempts = 0;
-    let (leader, probe_started, probe_latency) = (0..=60)
+    let mut tick_elapsed = Duration::ZERO;
+    let mut first_tick_packet = None;
+    let (leader, probe_scheduled, probe_started, probe_latency) = (0..=60)
         .find_map(|slot| {
             let deadline = failed_at + probe_interval * slot;
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             if slot != 0 && (u64::from(slot) * 100).is_multiple_of(tick_ms) {
+                let tick_started = Instant::now();
                 for voter in &voters[1..] {
-                    deliver_excluding(&voters, voter.request(Request::Tick).packets, Some(1));
+                    let packets = voter.request(Request::Tick).packets;
+                    if first_tick_packet.is_none() && !packets.is_empty() {
+                        first_tick_packet = Some(failed_at.elapsed());
+                    }
+                    deliver_excluding(&voters, packets, Some(1));
                 }
+                tick_elapsed += tick_started.elapsed();
             }
             (1..voters.len()).find_map(|index| {
                 for (other, voter) in voters.iter().enumerate().skip(1) {
@@ -2664,7 +2672,14 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                 let started = failed_at.elapsed();
                 voters[index]
                     .try_direct_write(std::slice::from_ref(&probe), false)
-                    .map(|(measurement, _)| (index, started, measurement.client_time))
+                    .map(|(measurement, _)| {
+                        (
+                            index,
+                            deadline - failed_at,
+                            started,
+                            measurement.client_time,
+                        )
+                    })
             })
         })
         .expect("a surviving voter must acknowledge a write after election");
@@ -2677,6 +2692,13 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         first_ack.as_micros(),
         probe_started.as_micros(),
         probe_latency.as_micros(),
+    );
+
+    println!(
+        "successful_probe_scheduled_us={} election_tick_driver_total_us={} first_outbound_tick_packet_us={}",
+        probe_scheduled.as_micros(),
+        tick_elapsed.as_micros(),
+        first_tick_packet.map_or_else(|| "none".into(), |elapsed| elapsed.as_micros().to_string()),
     );
 
     voters[leader].request(Request::CloseDirectPeers);
