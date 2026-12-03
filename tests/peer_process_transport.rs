@@ -2034,6 +2034,7 @@ fn run_durable_batch(
         }
     }
     report_benchmark_boundary("workload", "start");
+    let workload_start = Instant::now();
     for entries in expected.chunks(batch_size) {
         let started = Instant::now();
         let batch = if direct {
@@ -2055,6 +2056,7 @@ fn run_durable_batch(
         traffic.packets += batch.packets;
         traffic.encoded_bytes += batch.encoded_bytes;
     }
+    let workload_elapsed = workload_start.elapsed();
     report_benchmark_boundary("workload", "end");
     if let Some(paths) = process_counters {
         for path in &paths {
@@ -2171,12 +2173,15 @@ fn run_durable_batch(
         "voters={count} payload={payload_bytes} entries_per_exchange={batch_size} \
          receive_batch={receive_batch} grouped={multi_entry} direct={direct} samples={} \
          proposals={} submitted_bytes={submitted_bytes} \
+         workload_elapsed_us={} workload_ops_per_sec={:.2} \
          wal_growth_bytes={growth} wal_bytes_per_payload_byte={:.4} \
          raft_packets={} raft_bytes={} raft_bytes_per_payload_byte={:.4} \
          peer_allocation_calls={} peer_allocation_requested_bytes={} \
          router_exchange_p50_us={} router_exchange_p99_us={} router_exchange_max_us={}",
         exchange_times.len(),
         expected.len(),
+        workload_elapsed.as_micros(),
+        expected.len() as f64 / workload_elapsed.as_secs_f64(),
         growth as f64 / submitted_bytes as f64,
         traffic.packets,
         traffic.encoded_bytes,
