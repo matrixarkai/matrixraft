@@ -281,7 +281,7 @@ impl Source {
     }
     fn read_file_fragment(
         prefix: &[u8],
-        mut file: &File,
+        file: &File,
         offset: usize,
         output: &mut [u8],
     ) -> Result<(), RaftError> {
@@ -290,10 +290,18 @@ impl Source {
             output[..head].copy_from_slice(&prefix[offset..offset + head]);
         }
         if head < output.len() {
-            file.seek(SeekFrom::Start((offset + head - prefix.len()) as u64))
+            let position = (offset + head - prefix.len()) as u64;
+            #[cfg(unix)]
+            std::os::unix::fs::FileExt::read_exact_at(file, &mut output[head..], position)
                 .map_err(storage_error)?;
-            file.read_exact(&mut output[head..])
-                .map_err(storage_error)?;
+            #[cfg(not(unix))]
+            {
+                let mut file = file;
+                file.seek(SeekFrom::Start(position))
+                    .map_err(storage_error)?;
+                file.read_exact(&mut output[head..])
+                    .map_err(storage_error)?;
+            }
         }
         Ok(())
     }
