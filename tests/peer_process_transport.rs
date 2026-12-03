@@ -122,6 +122,7 @@ const READ_BENCHMARK_VALUE: [u8; 4096] = [42; 4096];
 struct SnapshotRestoreSample {
     restores: usize,
     writes: usize,
+    allocation_requested_bytes: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -192,6 +193,7 @@ const BINARY_DIRECT_PROPOSE: u8 = 0x82;
 const BINARY_DIRECT_GROUP: u8 = 0x83;
 const BINARY_DIRECT_BATCH: u8 = 0x84;
 const BINARY_DIRECT_TICK: u8 = 0x85;
+const BINARY_TICK: u8 = 0x86;
 
 #[derive(prost::Message)]
 struct DirectGroup {
@@ -315,6 +317,30 @@ fn gzip_checkpoint(bytes: &[u8], args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+fn restore_uncompressed_entries(reader: &mut dyn Read, length: u64) -> Vec<Vec<u8>> {
+    let mut reader = reader.take(length);
+    let mut entries = Vec::new();
+    while reader.limit() > 0 {
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte[0], 0x0a, "expected repeated checkpoint entry");
+        let mut prefix = [0; 10];
+        let prefix_len = (0..prefix.len())
+            .find(|&i| {
+                reader.read_exact(&mut prefix[i..=i]).unwrap();
+                prefix[i] & 0x80 == 0
+            })
+            .expect("checkpoint entry length exceeds protobuf varint size")
+            + 1;
+        let entry_len = prost::decode_length_delimiter(&prefix[..prefix_len]).unwrap();
+        assert!(entry_len as u64 <= reader.limit());
+        let mut entry = vec![0; entry_len];
+        reader.read_exact(&mut entry).unwrap();
+        entries.push(entry);
+    }
+    entries
+}
+
 fn collect_ready(
     peer: &mut DurablePeer,
     applied: &mut Vec<Vec<u8>>,
@@ -329,17 +355,25 @@ fn collect_ready(
             Ok(())
         },
         |_, reader, length| {
-            let mut bytes = Vec::with_capacity(length as usize);
-            reader.read_to_end(&mut bytes).unwrap();
-            assert_eq!(bytes.len() as u64, length);
-            let snapshot = if bytes.starts_with(&[0x1f, 0x8b]) {
-                std::borrow::Cow::Owned(gzip_checkpoint(&bytes, &["-d", "-c"]))
+            let before = ALLOCATIONS.get();
+            let restored = if std::env::var_os("PARITY_STREAM_CHECKPOINT_VALUES").is_some() {
+                restore_uncompressed_entries(reader, length)
             } else {
-                std::borrow::Cow::Borrowed(bytes.as_slice())
+                let mut bytes = Vec::with_capacity(length as usize);
+                reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes.len() as u64, length);
+                let snapshot = if bytes.starts_with(&[0x1f, 0x8b]) {
+                    std::borrow::Cow::Owned(gzip_checkpoint(&bytes, &["-d", "-c"]))
+                } else {
+                    std::borrow::Cow::Borrowed(bytes.as_slice())
+                };
+                <DirectGroup as prost::Message>::decode(snapshot.as_ref())
+                    .unwrap()
+                    .entries
             };
-            **applied.borrow_mut() = <DirectGroup as prost::Message>::decode(snapshot.as_ref())
-                .unwrap()
-                .entries;
+            **applied.borrow_mut() = restored;
+            snapshot_restores.allocation_requested_bytes +=
+                ALLOCATIONS.get().requested_bytes - before.requested_bytes;
             snapshot_restores.restores += 1;
             snapshot_restores.writes = applied.borrow().len();
             Ok(())
@@ -535,6 +569,7 @@ fn peer_transport_child() {
                         | &BINARY_DIRECT_GROUP
                         | &BINARY_DIRECT_BATCH
                         | &BINARY_DIRECT_TICK
+                        | &BINARY_TICK
                 )
             );
             let request = if binary {
@@ -542,6 +577,7 @@ fn peer_transport_child() {
                     BINARY_PROPOSE => Request::Propose(frame),
                     BINARY_STEP => Request::Step(frame),
                     BINARY_DIRECT_TICK => Request::DirectTick,
+                    BINARY_TICK => Request::Tick,
                     BINARY_DIRECT_PROPOSE => Request::DirectPropose(frame),
                     BINARY_DIRECT_GROUP => Request::DirectProposeGroup(
                         <DirectGroup as prost::Message>::decode(frame.as_slice())
@@ -648,7 +684,7 @@ fn peer_transport_child() {
                         peer.propose(bytes).unwrap();
                     }
                 }
-                Request::Step(bytes) => peer.step(&bytes).unwrap(),
+                Request::Step(bytes) => peer.step_owned(bytes).unwrap(),
                 Request::DriveTransfer { packet, probe } => {
                     peer.step(&packet).unwrap();
                     handoff_probe = probe;
@@ -844,6 +880,11 @@ fn peer_transport_child() {
                 );
                 (traffic.packets, traffic.encoded_bytes)
             });
+            if std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some()
+                && direct_traffic.is_some()
+            {
+                outbound.clear();
+            }
             if direct_read {
                 assert!(
                     read_quorum_us.is_some(),
@@ -1033,9 +1074,10 @@ impl Voter {
     }
     fn request(&self, request: Request) -> Reply {
         if std::env::var_os("MATRIXRAFT_BENCH_BINARY_FRAMES").is_some() {
-            let binary = match &request {
+            let binary: Option<(u8, &[u8])> = match &request {
                 Request::Propose(bytes) => Some((BINARY_PROPOSE, bytes)),
                 Request::Step(bytes) => Some((BINARY_STEP, bytes)),
+                Request::Tick => Some((BINARY_TICK, &[])),
                 _ => None,
             };
             if let Some((tag, bytes)) = binary {
@@ -2585,36 +2627,65 @@ fn four_voter_learner_promotion_measurements() {
     let start = |id| Voter::start(root.path(), id, 4);
     let mut voters: Vec<_> = (1..=3).map(start).collect();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
+    let value_size =
+        std::env::var("PARITY_VALUE_SIZE").map_or(4096, |value| value.parse().unwrap());
+    let value_count =
+        std::env::var("PARITY_VALUE_COUNT").map_or(32, |value| value.parse().unwrap());
+    assert!((1..=1024 * 1024).contains(&value_size));
+    assert!(value_count > 0);
+    let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESS_CHECKPOINT").is_some();
+    assert!(
+        !compress || std::env::var_os("PARITY_STREAM_CHECKPOINT_VALUES").is_none(),
+        "the incremental entry decoder requires an uncompressed checkpoint"
+    );
     let fixture = std::env::var_os("PARITY_LEARNER_PAYLOAD_FILE").map(|path| {
         let bytes = std::fs::read(path).unwrap();
-        assert_eq!(bytes.len(), 33 * 4096);
+        assert_eq!(bytes.len(), (value_count + 1) * value_size);
         bytes
     });
-    let payload = |index: u8| {
+    let payload = |index: usize| {
         if let Some(bytes) = &fixture {
-            let start = usize::from(index) * 4096;
-            bytes[start..start + 4096].to_vec()
+            let start = index * value_size;
+            bytes[start..start + value_size].to_vec()
         } else {
-            vec![index; 4096]
+            vec![index as u8; value_size]
         }
     };
-    let mut expected: Vec<_> = (0..32).map(payload).collect();
-    deliver(
-        &voters,
-        voters[0]
-            .request(Request::ProposeGroup(expected.clone()))
-            .packets,
-    );
+    let mut expected: Vec<_> = (0..value_count).map(payload).collect();
+    for value in &expected {
+        deliver(
+            &voters,
+            voters[0].request(Request::Propose(value.clone())).packets,
+        );
+    }
+    let inspect_metadata =
+        |voter: &Voter| voter.request(Request::InspectRange { start: 0, end: 0 });
+    let verify_values = |voter: &Voter, values: &[Vec<u8>]| {
+        assert_eq!(
+            voter.request(Request::AppliedCount).applied_count,
+            Some(values.len())
+        );
+        let width = (1024 * 1024 / value_size).clamp(1, 8);
+        for (i, chunk) in values.chunks(width).enumerate() {
+            let start = i * width;
+            let reply = voter.request(Request::InspectRange {
+                start,
+                end: start + chunk.len(),
+            });
+            assert_eq!(reply.applied, chunk);
+        }
+    };
+    let add_started = Instant::now();
     deliver_excluding(
         &voters,
         voters[0].request(Request::AddAutomaticLearner(4)).packets,
         Some(4),
     );
-    let membership = voters[0].request(Request::Inspect).membership.unwrap();
+    let membership = inspect_metadata(&voters[0]).membership.unwrap();
     assert_eq!(membership.voters, vec![1, 2, 3]);
     assert_eq!(membership.learners, vec![4]);
     let checkpoint = voters[0].request(Request::CreateCheckpoint {
-        compress: std::env::var_os("MATRIXRAFT_BENCH_COMPRESS_CHECKPOINT").is_some(),
+        compress,
         file_backed: true,
     });
     let checkpoint_bytes = checkpoint.checkpoint_bytes.unwrap();
@@ -2635,10 +2706,25 @@ fn four_voter_learner_promotion_measurements() {
                 .unwrap();
         }
     }
+    let direct = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some();
+    report_benchmark_boundary("learner", "start");
     let started = Instant::now();
     let mut catchup = ReplicationTraffic::default();
     let promoted = (0..100).any(|_| {
-        let traffic = deliver(&voters, voters[0].request(Request::Tick).packets);
+        let traffic = if direct {
+            for voter in &voters {
+                voter.connection.borrow_mut().take();
+            }
+            let leader = voters[0].direct_tick();
+            voters[0].connection.borrow_mut().take();
+            let learner = voters[3].direct_tick();
+            ReplicationTraffic {
+                packets: leader.packets + learner.packets,
+                encoded_bytes: leader.encoded_bytes + learner.encoded_bytes,
+            }
+        } else {
+            deliver(&voters, voters[0].request(Request::Tick).packets)
+        };
         catchup.packets += traffic.packets;
         catchup.encoded_bytes += traffic.encoded_bytes;
         let reply = voters[3].request(Request::InspectMembership);
@@ -2653,11 +2739,14 @@ fn four_voter_learner_promotion_measurements() {
         false
     });
     assert!(promoted, "the recovered learner must become a voter");
-    let promotion_us = started.elapsed().as_micros();
+    let finished = Instant::now();
+    let promotion_us = finished.duration_since(started).as_micros();
+    let add_to_promotion_us = finished.duration_since(add_started).as_micros();
+    report_benchmark_boundary("learner", "end");
     if let Some(paths) = allocation_paths {
         let mut calls = 0;
         let mut bytes = 0;
-        for path in paths {
+        for (index, path) in paths.into_iter().enumerate() {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
@@ -2665,16 +2754,27 @@ fn four_voter_learner_promotion_measurements() {
                 .write_all(&0u64.to_le_bytes())
                 .unwrap();
             let counters = std::fs::read(path).unwrap();
-            calls += u64::from_le_bytes(counters[8..16].try_into().unwrap());
-            bytes += u64::from_le_bytes(counters[16..24].try_into().unwrap());
+            let peer_calls = u64::from_le_bytes(counters[8..16].try_into().unwrap());
+            let peer_bytes = u64::from_le_bytes(counters[16..24].try_into().unwrap());
+            println!(
+                "voter={} allocation_calls={peer_calls} allocation_requested_bytes={peer_bytes}",
+                index + 1
+            );
+            calls += peer_calls;
+            bytes += peer_bytes;
         }
         assert!(calls > 0 && bytes > 0);
         println!("catchup_allocation_calls={calls} catchup_allocation_requested_bytes={bytes}");
     }
-    let restored = voters[3].request(Request::Inspect);
-    assert_eq!(restored.applied, expected);
-    assert_eq!(restored.snapshot_restores.unwrap().restores, 1);
-    let payload = payload(32);
+    let restored = inspect_metadata(&voters[3]);
+    verify_values(&voters[3], &expected);
+    let restore = restored.snapshot_restores.unwrap();
+    assert_eq!(restore.restores, 1);
+    println!(
+        "learner_restore_allocation_requested_bytes={}",
+        restore.allocation_requested_bytes
+    );
+    let payload = payload(value_count);
     deliver(
         &voters,
         voters[0].request(Request::Propose(payload.clone())).packets,
@@ -2682,14 +2782,14 @@ fn four_voter_learner_promotion_measurements() {
     expected.push(payload);
     drop(voters);
     for voter in (1..=4).map(start) {
-        let reply = voter.request(Request::Inspect);
+        let reply = inspect_metadata(&voter);
         let membership = reply.membership.unwrap();
         assert_eq!(membership.voters, vec![1, 2, 3, 4]);
         assert!(membership.learners.is_empty() && membership.outgoing.is_empty());
-        assert_eq!(reply.applied, expected);
+        verify_values(&voter, &expected);
     }
     println!(
-        "promotion_us={promotion_us} checkpoint_bytes={checkpoint_bytes} catchup_raft_packets={} catchup_raft_bytes={} verified_writes={}",
+        "promotion_us={promotion_us} add_to_promotion_us={add_to_promotion_us} checkpoint_bytes={checkpoint_bytes} catchup_raft_packets={} catchup_raft_bytes={} verified_writes={}",
         catchup.packets, catchup.encoded_bytes, expected.len()
     );
 }
