@@ -1134,6 +1134,58 @@ fn automatic_learner_checkpoints_keep_intent_through_all_transport_formats() {
 }
 
 #[test]
+fn snapshot_confirmation_sends_promotion_without_an_empty_append() {
+    use raft_core::eraftpb::{EntryType, Message, MessageType};
+
+    let mut c = Cluster::new();
+    c.write(1, 7);
+    c.open(4);
+    c.isolated.insert(4);
+    c.change(1, MembershipChange::AddLearnerAuto(4));
+    let leader = c.peers.get_mut(&1).unwrap();
+    let cut = leader.applied_index();
+    leader
+        .checkpoint_from_reader(&mut 7u64.to_be_bytes().as_slice(), 8)
+        .unwrap();
+
+    c.hold_append_acks_from = Some(4);
+    c.isolated.clear();
+    for _ in 0..100 {
+        c.tick();
+        if !c.held_acks.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let [ack] = c.held_acks.as_slice() else {
+        panic!("expected one durable checkpoint acknowledgment");
+    };
+    let leader = c.peers.get_mut(&1).unwrap();
+    leader.step(&ack.bytes).unwrap();
+    let packets = leader.process_ready(|_, _| Ok(())).unwrap();
+    let appends: Vec<_> = packets
+        .iter()
+        .filter(|packet| packet.to == 4)
+        .map(|packet| MembershipPacket::decode(packet.bytes.as_slice()).unwrap())
+        .filter(|packet| packet.version == 1)
+        .map(|packet| Message::decode(packet.message.as_slice()).unwrap())
+        .filter(|message| message.get_msg_type() == MessageType::MsgAppend)
+        .collect();
+    let [append] = appends.as_slice() else {
+        panic!("expected one append to the caught-up learner");
+    };
+    assert_eq!(append.index, cut);
+    assert_eq!(append.commit, cut);
+    assert_eq!(append.entries.len(), 1);
+    assert_eq!(
+        append.entries[0].get_entry_type(),
+        EntryType::EntryConfChangeV2
+    );
+    assert_eq!(leader.membership().voters, vec![1, 2, 3]);
+    assert_eq!(leader.commit_index(), cut);
+}
+
+#[test]
 fn staged_learner_policies_replay_later_intents_and_cancellations() {
     for (before, cancel) in [(true, false), (false, false), (false, true)] {
         let mut c = Cluster::new();
