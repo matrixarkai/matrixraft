@@ -134,6 +134,12 @@ const READ_BENCHMARK_VALUE: [u8; 4096] = [42; 4096];
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct SnapshotRestoreSample {
+    #[serde(skip)]
+    track_promotion: bool,
+    #[serde(skip)]
+    restore_completed_at: Option<Instant>,
+    promotion_after_restore_us: Option<u128>,
+    promotion_applied_unix_us: Option<u128>,
     elapsed_us: u128,
     completed_unix_us: u128,
     restores: usize,
@@ -405,7 +411,7 @@ fn collect_ready(
     snapshot_restores: &mut SnapshotRestoreSample,
 ) -> Vec<(u64, Vec<u8>)> {
     let applied = std::cell::RefCell::new(applied);
-    peer.process_ready_with_snapshot_reader(
+    let packets = peer.process_ready_with_snapshot_reader(
         |_, bytes| {
             if !bytes.is_empty() {
                 applied.borrow_mut().push(bytes.to_vec());
@@ -436,17 +442,34 @@ fn collect_ready(
             snapshot_restores.restores += 1;
             snapshot_restores.writes = applied.borrow().len();
             snapshot_restores.elapsed_us += started.elapsed().as_micros();
+            if snapshot_restores.track_promotion {
+                snapshot_restores.restore_completed_at = Some(Instant::now());
+            }
             snapshot_restores.completed_unix_us = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_micros();
             Ok(())
         },
-    )
-    .unwrap()
-    .into_iter()
-    .map(|packet| (packet.to, packet.bytes))
-    .collect()
+    );
+    let packets = packets.unwrap();
+    if let Some(restored) = snapshot_restores.restore_completed_at {
+        let membership = peer.membership();
+        if membership.outgoing_voters.is_empty() && membership.voters.contains(&peer.node_id()) {
+            snapshot_restores.promotion_after_restore_us = Some(restored.elapsed().as_micros());
+            snapshot_restores.promotion_applied_unix_us = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_micros(),
+            );
+            snapshot_restores.restore_completed_at = None;
+        }
+    }
+    packets
+        .into_iter()
+        .map(|packet| (packet.to, packet.bytes))
+        .collect()
 }
 
 struct EarlyReplication {
@@ -657,7 +680,10 @@ fn peer_transport_child() {
     let pending = root.join(format!("{id}.pending"));
     std::fs::write(&pending, address).unwrap();
     std::fs::rename(pending, root.join(format!("{id}.addr"))).unwrap();
-    let mut snapshot_restores = SnapshotRestoreSample::default();
+    let mut snapshot_restores = SnapshotRestoreSample {
+        track_promotion: learner_bootstrap && id == count,
+        ..Default::default()
+    };
     let mut applied = Vec::new();
     let mut peer_allocations = PeerAllocations::default();
     let mut outbound = BTreeMap::new();
@@ -3363,6 +3389,11 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
     println!(
         "learner_restore_allocation_requested_bytes={} learner_restore_us={} learner_restore_completed_unix_us={}",
         restore.allocation_requested_bytes, restore.elapsed_us, restore.completed_unix_us
+    );
+    println!(
+        "learner_promotion_after_restore_us={} learner_promotion_applied_unix_us={}",
+        restore.promotion_after_restore_us.unwrap(),
+        restore.promotion_applied_unix_us.unwrap(),
     );
     let payload = payload(value_count);
     deliver(

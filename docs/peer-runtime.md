@@ -1356,8 +1356,10 @@ fourth through a file-backed checkpoint. Run
 `six_voter_learner_promotion_measurements` to start five voters and add a sixth
 using the same fixture. Both benchmarks measure catch-up and promotion, then
 verify the final voter configuration and applied data after restart. They report
-the learner's application restore duration and completion timestamp. Compare that timestamp with the promotion timestamp only when the
-processes share a clock. With `MATRIXRAFT_BENCH_DIRECT_LEARNER=1`, set
+the learner's application restore duration and completion timestamp, plus the
+time from restore to locally applied stable membership. Compare timestamps from
+the learner and the controller only when the processes share a clock. With
+`MATRIXRAFT_BENCH_DIRECT_LEARNER=1`, set
 `MATRIXRAFT_BENCH_EARLY_SEND=1` to dispatch peer exchanges in parallel. The
 fixture releases those connections before the next voter drives Ready. Set
 `MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP=1` with direct learner mode to keep
