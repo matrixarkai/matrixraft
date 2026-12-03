@@ -1244,9 +1244,9 @@ include the drain, and the benchmark still verifies every voter after restart.
 ordinary commit updates on subsequent appends or heartbeats. It may delay
 follower application until the next heartbeat, so the host must continue
 driving ticks during idle periods. Use
-`MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` with the overlap mode to measure
-this option. The final drain includes a heartbeat before verifying the
-followers' applied history.
+`MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST=1` to measure this option in direct
+write or leadership transfer runs. A final heartbeat runs outside the timed
+workload, before verifying the followers' applied history.
 
 Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
 direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
