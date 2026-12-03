@@ -2001,16 +2001,21 @@ fn run_durable_batch(
     let mut exchange_times = Vec::new();
     let mut commit_times = Vec::new();
     let direct = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_WRITES").is_some();
+    if direct {
+        for voter in &voters[1..] {
+            voter.connection.borrow_mut().take();
+        }
+        // Open the replication connections before measuring steady-state writes.
+        let packets: usize = (0..200 / election_tick_millis())
+            .map(|_| voters[0].direct_tick().packets)
+            .sum();
+        assert!(packets > 0, "warmup heartbeat did not reach the followers");
+    }
     let remote_allocations = std::env::var_os("MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS").is_some();
     if remote_allocations {
         assert!(std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_none());
         for voter in &voters {
             voter.request(Request::StartProcessAllocations);
-        }
-    }
-    if direct {
-        for voter in &voters[1..] {
-            voter.connection.borrow_mut().take();
         }
     }
     let process_counters = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").map(|_| {

@@ -1228,6 +1228,8 @@ For `five_voter_coalesced_write_measurements`, set
 `MATRIXRAFT_BENCH_WRITE_SETS` to choose between 1 and 256 sets of 16 independent
 writes. The default is 32 sets. The benchmark compares the complete applied
 history on each voter before and after restarting every voter.
+Direct write runs establish voter connections with a heartbeat before measuring
+write latency and process allocations.
 
 Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
 direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and
