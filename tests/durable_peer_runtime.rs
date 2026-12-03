@@ -871,16 +871,42 @@ fn forced_campaign_bypasses_lease_inhibition_but_waits_for_received_votes() {
 #[test]
 #[cfg(target_os = "linux")]
 fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
+    use std::time::Duration;
+
     let dir = Directory::new();
     let mut group = peers(&dir);
     let mut applied = Applied::new();
     group.get_mut(&1).unwrap().campaign().unwrap();
     pump(&mut group, &mut applied, None);
 
+    let before = group[&1].persisted_wal_bytes().unwrap();
+    let follower_before = group[&3].persisted_wal_bytes().unwrap();
+    let requests = group
+        .get_mut(&1)
+        .unwrap()
+        .begin_read_lease(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(group[&1].read_lease_position().unwrap().is_none());
+    let request = requests
+        .into_iter()
+        .find(|request| request.to == 3)
+        .unwrap();
+    group
+        .get_mut(&3)
+        .unwrap()
+        .step_owned(request.bytes)
+        .unwrap();
+    assert!(group[&3].has_ready());
+    pump(&mut group, &mut applied, None);
+    assert!(group[&1].read_lease_position().unwrap().is_some());
+    assert_eq!(group[&1].persisted_wal_bytes().unwrap(), before);
+    assert_eq!(group[&3].persisted_wal_bytes().unwrap(), follower_before);
+
     let options = dir.options(3, vec![1, 2, 3]);
     drop(group.remove(&3).unwrap());
     let marker = options.wal_path.with_extension("read-lease.grant");
-    std::fs::File::create(marker).unwrap().sync_all().unwrap();
+    assert!(marker.is_file());
     group.insert(3, DurablePeer::open(options).unwrap());
     assert!(group.get_mut(&3).unwrap().campaign().is_err());
     assert!(group.get_mut(&3).unwrap().force_campaign().is_err());
@@ -899,6 +925,7 @@ fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
     assert_eq!(applied[&3].last().unwrap().1, b"replicated");
     let term = group[&3].term();
     group.get_mut(&1).unwrap().transfer_leadership(3).unwrap();
+    assert!(group[&1].read_lease_position().unwrap().is_none());
     pump(&mut group, &mut applied, None);
     assert!(group[&1].is_leader());
     assert_eq!(group[&3].term(), term);

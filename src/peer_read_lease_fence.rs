@@ -4,9 +4,54 @@ use super::*;
 use std::time::Duration;
 
 const MAX_GRANT: Duration = Duration::from_secs(1);
+pub(super) const PACKET_VERSION: u32 = 9;
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct Grant {
+    #[prost(uint64, tag = "1")]
+    from: u64,
+    #[prost(uint64, tag = "2")]
+    to: u64,
+    #[prost(uint64, tag = "3")]
+    term: u64,
+    #[prost(uint64, tag = "4")]
+    nonce: u64,
+    #[prost(uint64, tag = "5")]
+    hold_nanos: u64,
+    #[prost(bool, tag = "6")]
+    acknowledgment: bool,
+}
+
+impl Grant {
+    fn packet(&self, group: u64) -> PeerPacket {
+        PeerPacket {
+            to: self.to,
+            bytes: Packet {
+                version: PACKET_VERSION,
+                group,
+                message: self.encode_to_vec().into(),
+            }
+            .encode_to_vec(),
+        }
+    }
+}
+
+struct Acquisition {
+    term: u64,
+    nonce: u64,
+    hold_nanos: u64,
+    deadline: Duration,
+    grants: BTreeSet<u64>,
+}
 
 pub(super) struct Fence {
     deadline: Option<Duration>,
+    owner: Option<(u64, u64)>,
+    marker_synced: bool,
+    nonce: u64,
+    acquisition: Option<Acquisition>,
+    reply: Option<PeerPacket>,
+    last_granted: Option<(u64, u64, u64)>,
 }
 
 impl Fence {
@@ -21,7 +66,15 @@ impl Fence {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(storage_error(error)),
         };
-        Ok(Self { deadline })
+        Ok(Self {
+            deadline,
+            owner: None,
+            marker_synced: false,
+            nonce: 0,
+            acquisition: None,
+            reply: None,
+            last_granted: None,
+        })
     }
 
     pub(super) fn active(&mut self) -> Result<bool, RaftError> {
@@ -32,6 +85,202 @@ impl Fence {
             self.deadline = None;
         }
         Ok(false)
+    }
+
+    fn grant(&mut self, wal: &Path, owner: (u64, u64), hold: Duration) -> Result<bool, RaftError> {
+        let active = self.active()?;
+        if active && self.owner != Some(owner) {
+            return Ok(false);
+        }
+        if !self.marker_synced {
+            boot_elapsed()?;
+            let marker = wal.with_extension("read-lease.grant");
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&marker)
+                .map_err(storage_error)?;
+            file.sync_all().map_err(storage_error)?;
+            let directory = marker
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            File::open(directory)
+                .and_then(|file| file.sync_all())
+                .map_err(storage_error)?;
+            self.marker_synced = true;
+        }
+        let deadline = boot_elapsed()?
+            .checked_add(hold)
+            .ok_or_else(|| invalid("read lease grant exceeds clock bounds"))?;
+        self.deadline = Some(if active {
+            self.deadline.unwrap().max(deadline)
+        } else {
+            deadline
+        });
+        self.owner = Some(owner);
+        Ok(true)
+    }
+
+    pub(super) fn has_reply(&self) -> bool {
+        self.reply.is_some()
+    }
+
+    pub(super) fn take_reply(&mut self) -> Option<PeerPacket> {
+        self.reply.take()
+    }
+}
+
+impl DurablePeer {
+    // The first implementation has no lease protocol for changing voter sets.
+    fn fixed_read_lease_voters(&self) -> Result<(), RaftError> {
+        if !self.store.permitted.is_empty() || self.store.witness_identity.is_some() {
+            return Err(invalid("read leases require fixed data voter membership"));
+        }
+        Ok(())
+    }
+
+    /// Start a lease acquisition and return the grant requests to send to peers.
+    /// Only enable this on hosts with suspend-aware elapsed clocks whose rates
+    /// stay within one quarter of real time, including across VM pauses.
+    pub fn begin_read_lease(&mut self, hold: Duration) -> Result<Vec<PeerPacket>, RaftError> {
+        self.healthy()?;
+        self.membership_recovered()?;
+        self.fixed_read_lease_voters()?;
+        if !self.is_leader()
+            || self.raw.raft.lead_transferee.is_some()
+            || self.drain_through.is_some()
+            || !self.raw.raft.commit_to_current_term()
+        {
+            return Err(invalid(
+                "read lease requires stable current-term leadership",
+            ));
+        }
+        if hold < Duration::from_millis(1) || hold > MAX_GRANT {
+            return Err(invalid("read lease hold exceeds supported bounds"));
+        }
+        let term = self.term();
+        let node = self.options.node_id;
+        let elapsed = boot_elapsed()?;
+        let fence = &mut self.read_lease_fence;
+        let nonce = fence
+            .nonce
+            .checked_add(1)
+            .ok_or_else(|| invalid("read lease sequence exhausted"))?;
+        if !fence.grant(&self.options.wal_path, (term, node), hold)? {
+            return Err(invalid("local voter is fenced for another leader"));
+        }
+        fence.nonce = nonce;
+        let hold_nanos = hold.as_nanos() as u64;
+        fence.acquisition = Some(Acquisition {
+            term,
+            nonce,
+            hold_nanos,
+            deadline: elapsed
+                .checked_add(hold / 2)
+                .ok_or_else(|| invalid("read lease deadline exceeds clock bounds"))?,
+            grants: BTreeSet::from([node]),
+        });
+        Ok(self
+            .options
+            .voters
+            .iter()
+            .copied()
+            .filter(|&to| to != node)
+            .map(|to| {
+                Grant {
+                    from: node,
+                    to,
+                    term,
+                    nonce,
+                    hold_nanos,
+                    acknowledgment: false,
+                }
+                .packet(self.options.group_id)
+            })
+            .collect())
+    }
+
+    /// Return the current applied read fence if the lease still covers this term.
+    pub fn read_lease_position(&self) -> Result<Option<LogId>, RaftError> {
+        self.healthy()?;
+        self.fixed_read_lease_voters()?;
+        let Some(lease) = &self.read_lease_fence.acquisition else {
+            return Ok(None);
+        };
+        let term = self.term();
+        let index = self.commit_index();
+        if !self.is_leader()
+            || self.raw.raft.lead_transferee.is_some()
+            || self.drain_through.is_some()
+            || lease.term != term
+            || boot_elapsed()? >= lease.deadline
+            || lease.grants.len() <= self.options.voters.len() / 2
+            || self.applied_index() < index
+        {
+            return Ok(None);
+        }
+        Ok(Some(LogId { term, index }))
+    }
+
+    pub(super) fn step_read_lease(&mut self, bytes: &[u8]) -> Result<(), RaftError> {
+        self.fixed_read_lease_voters()?;
+        if bytes.len() > 64 {
+            return Err(invalid("read lease packet exceeds size limit"));
+        }
+        let message = Grant::decode(bytes).map_err(invalid)?;
+        if message.to != self.options.node_id
+            || message.from == message.to
+            || message.nonce == 0
+            || !self.options.voters.contains(&message.from)
+            || message.hold_nanos < 1_000_000
+            || u128::from(message.hold_nanos) > MAX_GRANT.as_nanos()
+        {
+            return Err(invalid("invalid read lease packet"));
+        }
+        if message.term != self.term() {
+            return Ok(());
+        }
+        if message.acknowledgment {
+            if self.is_leader() {
+                if let Some(lease) = &mut self.read_lease_fence.acquisition {
+                    if lease.term == message.term
+                        && lease.nonce == message.nonce
+                        && lease.hold_nanos == message.hold_nanos
+                        && boot_elapsed()? < lease.deadline
+                    {
+                        lease.grants.insert(message.from);
+                    }
+                }
+            }
+        } else if self.raw.raft.state == StateRole::Follower
+            && self.leader_id() == Some(message.from)
+            && self.drain_through.is_none()
+            && !self
+                .read_lease_fence
+                .last_granted
+                .is_some_and(|(term, from, nonce)| {
+                    (term, from) == (message.term, message.from) && nonce >= message.nonce
+                })
+            && self.read_lease_fence.grant(
+                &self.options.wal_path,
+                (message.term, message.from),
+                Duration::from_nanos(message.hold_nanos),
+            )?
+        {
+            self.read_lease_fence.last_granted = Some((message.term, message.from, message.nonce));
+            self.read_lease_fence.reply = Some(
+                Grant {
+                    from: message.to,
+                    to: message.from,
+                    acknowledgment: true,
+                    ..message
+                }
+                .packet(self.options.group_id),
+            );
+        }
+        Ok(())
     }
 }
 

@@ -4506,6 +4506,9 @@ impl DurablePeer {
             return Err(invalid("peer packet exceeds size limit"));
         }
         let (version, group, original_message) = self.decode_witness_input(bytes)?;
+        if version == read_lease_fence::PACKET_VERSION && group == self.options.group_id {
+            return self.step_read_lease(original_message);
+        }
         if !matches!(version, 1..=7) || group != self.options.group_id {
             return Err(invalid("peer packet identity or encoding mismatch"));
         }
@@ -4935,6 +4938,7 @@ impl DurablePeer {
                     .as_ref()
                     .is_none_or(|pipeline| !pipeline.active()))
                 || self.raw.has_ready()
+                || self.read_lease_fence.has_reply()
                 || (!self.deferred_reads.is_empty()
                     && self.is_leader()
                     && self.raw.raft.commit_to_current_term())
@@ -5443,6 +5447,9 @@ impl DurablePeer {
     ) -> Result<Vec<PeerPacket>, RaftError> {
         self.expire_read_deadlines()?;
         let mut output = Vec::new();
+        if self.drain_through.is_none() {
+            output.extend(self.read_lease_fence.take_reply());
+        }
         let mut deferred = false;
         let mut applied_batch = false;
         let mut restore_attempted = false;
