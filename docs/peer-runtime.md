@@ -1113,6 +1113,21 @@ inside the noise of a shared machine. Appends still extend the file's length, so
 `fsync` still has to commit that change. A filesystem or device where allocating blocks
 is the expensive part may behave differently.
 
+## Prewriting WAL space with zeros
+
+`PeerTuning::wal_zero_fill_bytes` opts into a zero-filled tail for new WALs
+and checkpoint replacements on Unix. It accepts 4 KiB through 512 MiB and
+defaults to `None`. The journal writes and syncs zeros ahead of its logical
+end, then overwrites that space with records. Opening an existing WAL
+preserves its layout until a checkpoint replaces it.
+
+Set `MATRIXRAFT_BENCH_WAL_ZERO_FILL_BYTES=4194304` for a 4 MiB extent in the
+process write benchmark. Leave the variable unset for the default layout.
+Keep compact commit watermarks disabled in both runs when comparing the
+layouts. Measure bytes written and syncs when an extent is filled as well as
+steady-state latency. The benchmark's logical WAL growth excludes the
+zero-filled tail and does not count the extra writes used to fill it.
+
 ## Compact commit watermarks
 
 `PeerTuning::compact_commit_watermarks` enables fixed 24-byte commit-only
