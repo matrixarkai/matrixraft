@@ -1265,7 +1265,8 @@ the leader sends replication directly to the other voters. The benchmark
 reports encoded Raft bytes for that window. Set
 `MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT=1` as well to compress the application
 payload with gzip in the benchmark. The benchmark keeps the raw payload when
-gzip would enlarge it. This requires gzip on each voter. Set
+gzip would enlarge it. This requires gzip on each voter. The benchmark reports
+the checkpoint creation request duration separately from catch-up. Set
 `MATRIXRAFT_BENCH_RANDOM_PAYLOADS=1` for reproducible high-entropy payloads.
 
 Set `MATRIXRAFT_BENCH_FILE_CHECKPOINT=1` together with snapshot catch-up to
