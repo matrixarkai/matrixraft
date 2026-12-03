@@ -47,12 +47,18 @@ struct Acquisition {
     voters: Vec<u64>,
 }
 
+struct ConfirmedLease {
+    term: u64,
+    deadline: Duration,
+}
+
 pub(super) struct Fence {
     deadline: Option<Duration>,
     owner: Option<(u64, u64)>,
     marker_synced: bool,
     nonce: u64,
     acquisition: Option<Acquisition>,
+    confirmed: Option<ConfirmedLease>,
     reply: Option<PeerPacket>,
     last_granted: Option<(u64, u64, u64)>,
 }
@@ -75,6 +81,7 @@ impl Fence {
             marker_synced: false,
             nonce: 0,
             acquisition: None,
+            confirmed: None,
             reply: None,
             last_granted: None,
         })
@@ -141,6 +148,28 @@ impl Fence {
 
     pub(super) fn invalidate_acquisition(&mut self) {
         self.acquisition = None;
+        self.confirmed = None;
+    }
+
+    fn confirm_acquisition(&mut self, now: Duration) {
+        let Some(pending) = &self.acquisition else {
+            return;
+        };
+        if now >= pending.deadline || pending.grants.len() <= pending.voters.len() / 2 {
+            return;
+        }
+        let pending = self.acquisition.take().unwrap();
+        let deadline = self
+            .confirmed
+            .as_ref()
+            .filter(|lease| lease.term == pending.term)
+            .map_or(pending.deadline, |lease| {
+                lease.deadline.max(pending.deadline)
+            });
+        self.confirmed = Some(ConfirmedLease {
+            term: pending.term,
+            deadline,
+        });
     }
 }
 
@@ -210,6 +239,7 @@ impl DurablePeer {
             grants: BTreeSet::from([node]),
             voters: voters.clone(),
         });
+        fence.confirm_acquisition(boot_elapsed()?);
         let mut packets: Vec<_> = voters
             .iter()
             .copied()
@@ -234,7 +264,7 @@ impl DurablePeer {
     /// Return the current applied read fence if the lease still covers this term.
     pub fn read_lease_position(&self) -> Result<Option<LogId>, RaftError> {
         self.healthy()?;
-        let Some(lease) = &self.read_lease_fence.acquisition else {
+        let Some(lease) = &self.read_lease_fence.confirmed else {
             return Ok(None);
         };
         let term = self.term();
@@ -244,7 +274,6 @@ impl DurablePeer {
             || self.drain_through.is_some()
             || lease.term != term
             || boot_elapsed()? >= lease.deadline
-            || lease.grants.len() <= lease.voters.len() / 2
             || self.applied_index() < index
         {
             return Ok(None);
@@ -270,15 +299,17 @@ impl DurablePeer {
         }
         if message.acknowledgment {
             if self.is_leader() {
+                let now = boot_elapsed()?;
                 if let Some(lease) = &mut self.read_lease_fence.acquisition {
                     if lease.term == message.term
                         && lease.nonce == message.nonce
                         && lease.hold_nanos == message.hold_nanos
                         && lease.voters == message.voters
                         && lease.voters.contains(&message.from)
-                        && boot_elapsed()? < lease.deadline
+                        && now < lease.deadline
                     {
                         lease.grants.insert(message.from);
+                        self.read_lease_fence.confirm_acquisition(now);
                     }
                 }
             }
