@@ -2868,6 +2868,13 @@ fn four_voter_learner_promotion_measurements() {
 #[test]
 #[ignore = "run explicitly to measure five-voter planned leader transfers"]
 fn five_voter_leader_transfer_measurements() {
+    let rounds = std::env::var("MATRIXRAFT_BENCH_TRANSFER_ROUNDS").map_or(32, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|rounds| (1..=256).contains(rounds))
+            .expect("MATRIXRAFT_BENCH_TRANSFER_ROUNDS must be between 1 and 256")
+    });
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
     let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
     assert!(!early_probe || target_drives);
@@ -2889,11 +2896,11 @@ fn five_voter_leader_transfer_measurements() {
     }
     let mut leader = 0;
     let mut expected = Vec::new();
-    let mut transfers = Vec::new();
+    let mut transfers = Vec::with_capacity(rounds);
     let mut transfer_packets = 0;
     let mut transfer_bytes = 0;
     report_benchmark_boundary("workload", "start");
-    for round in 0..32 {
+    for round in 0..rounds {
         for (index, voter) in voters.iter().enumerate() {
             if index != leader {
                 voter.connection.borrow_mut().take();
@@ -3010,11 +3017,13 @@ fn five_voter_leader_transfer_measurements() {
     transfers.sort_unstable_by_key(|(total, ..)| *total);
     let (total, exchange, turnover, write_us, observed) =
         transfers[(transfers.len() * 99).div_ceil(100) - 1];
+    let median = transfers[(transfers.len() - 1) / 2].0;
     println!(
-        "transfers={} verified_writes={} transfer_p99_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe}",
+        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe}",
         transfers.len(),
         expected.len(),
-        total.as_micros()
+        total.as_micros(),
+        median.as_micros(),
     );
     println!(
         "transfer_tail_exchange_us={} target_observed_us={observed} connection_turnover_us={} first_write_ack_us={write_us}",
