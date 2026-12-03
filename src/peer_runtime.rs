@@ -18,7 +18,7 @@ use raft_core::{
 };
 use std::{
     cell::Cell,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     fs::{File, OpenOptions},
     future::{poll_fn, Future},
     io::{IoSlice, Read, Seek, SeekFrom, Write},
@@ -2864,8 +2864,11 @@ struct PendingRead {
     deadline: Option<std::time::Instant>,
 }
 impl PendingRead {
-    fn context(&self) -> Vec<u8> {
-        [self.term.to_be_bytes(), self.token.to_be_bytes()].concat()
+    fn context(&self) -> [u8; 16] {
+        let mut context = [0; 16];
+        context[..8].copy_from_slice(&self.term.to_be_bytes());
+        context[8..].copy_from_slice(&self.token.to_be_bytes());
+        context
     }
 }
 /// A capture position bound to this open peer. Move this ticket to a worker with
@@ -2939,6 +2942,7 @@ pub struct DurablePeer {
     read_sequence: u64,
     read_limit: usize,
     pending_reads: BTreeMap<u64, PendingRead>,
+    read_heartbeat_routes: HashSet<(u64, u64, u64)>,
     deferred_reads: VecDeque<u64>,
     pending_restore: Option<Arc<Snapshot>>,
     restore_floor: u64,
@@ -3295,6 +3299,7 @@ impl DurablePeer {
                 .max_pending_campaign_receipts
                 .map(|limit| Box::new(campaign_receipts::Tracker::new(limit))),
             pending_reads: BTreeMap::new(),
+            read_heartbeat_routes: HashSet::new(),
             deferred_reads: VecDeque::new(),
             pending_restore,
             restore_floor: 0,
@@ -4352,7 +4357,7 @@ impl DurablePeer {
                 .get(&token)
                 .filter(|read| read.term == term)
             {
-                self.raw.read_index(read.context());
+                self.raw.read_index(read.context().to_vec());
             }
         }
         Ok(())
@@ -4387,7 +4392,8 @@ impl DurablePeer {
         // Preserve liveness and the latest commit position without retaining
         // redundant heartbeats. The core can confirm earlier reads from the
         // newest context; cancellation alone preserves other live contexts.
-        let mut seen = BTreeSet::new();
+        let seen = &mut self.read_heartbeat_routes;
+        seen.clear();
         let core = &mut self.raw.raft;
         core.msgs.reverse();
         core.msgs.retain(|message| {
