@@ -2642,23 +2642,38 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     for voter in &voters[1..] {
         voter.request(Request::SuppressDirectVoter(Some(1)));
     }
+    let direct_election = std::env::var_os("MATRIXRAFT_BENCH_DIRECT_ELECTION").is_some();
     let probe_interval = Duration::from_millis(100);
     let probe = payload(0x5a);
     let mut attempts = 0;
     let mut tick_elapsed = Duration::ZERO;
-    let mut first_tick_packet = None;
+    let mut first_tick_with_packets = None;
     let (leader, probe_scheduled, probe_started, probe_latency) = (0..=60)
         .find_map(|slot| {
             let deadline = failed_at + probe_interval * slot;
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
             if slot != 0 && (u64::from(slot) * 100).is_multiple_of(tick_ms) {
                 let tick_started = Instant::now();
-                for voter in &voters[1..] {
-                    let packets = voter.request(Request::Tick).packets;
-                    if first_tick_packet.is_none() && !packets.is_empty() {
-                        first_tick_packet = Some(failed_at.elapsed());
+                if direct_election {
+                    for voter in &voters[1..] {
+                        voter.connection.borrow_mut().take();
                     }
-                    deliver_excluding(&voters, packets, Some(1));
+                    for voter in &voters[1..] {
+                        let traffic = voter.direct_tick();
+                        if first_tick_with_packets.is_none() && traffic.packets > 0 {
+                            first_tick_with_packets = Some(failed_at.elapsed());
+                        }
+                        voter.request(Request::CloseDirectPeers);
+                        voter.connection.borrow_mut().take();
+                    }
+                } else {
+                    for voter in &voters[1..] {
+                        let packets = voter.request(Request::Tick).packets;
+                        if first_tick_with_packets.is_none() && !packets.is_empty() {
+                            first_tick_with_packets = Some(failed_at.elapsed());
+                        }
+                        deliver_excluding(&voters, packets, Some(1));
+                    }
                 }
                 tick_elapsed += tick_started.elapsed();
             }
@@ -2695,10 +2710,10 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     );
 
     println!(
-        "successful_probe_scheduled_us={} election_tick_driver_total_us={} first_outbound_tick_packet_us={}",
+        "successful_probe_scheduled_us={} election_tick_driver_total_us={} first_tick_with_packets_observed_us={} direct_election={direct_election}",
         probe_scheduled.as_micros(),
         tick_elapsed.as_micros(),
-        first_tick_packet.map_or_else(|| "none".into(), |elapsed| elapsed.as_micros().to_string()),
+        first_tick_with_packets.map_or_else(|| "none".into(), |elapsed| elapsed.as_micros().to_string()),
     );
 
     voters[leader].request(Request::CloseDirectPeers);
