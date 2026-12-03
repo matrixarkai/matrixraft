@@ -1411,12 +1411,12 @@ adapter on the controller, then run the same workload.
 ```sh
 export BASELINE_RAFT_NATIVE_VOTER_LAUNCHER="$PWD/scripts/launch_benchmark_voter.py"
 export BASELINE_RAFT_NATIVE_WAL_SCANNER="$PWD/scripts/sample_benchmark_wal.py"
-export BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS=0
 bash scripts/baseline_raft_native_kvbench_adapter.sh \
   --workload single_key_writes --node-count 5 --iterations 512 \
   --batch-size 1 --payload-size-bytes 4096
 ```
 
+The adapter defaults to a single latency report covering the full workload.
 Set `MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS=1` for both runs when the same probe
 is available on all voters. The probe counts whole-process allocations.
 Use workload-window packet captures on the voter network for a matched IP-byte

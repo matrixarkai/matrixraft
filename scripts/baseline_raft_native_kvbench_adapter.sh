@@ -334,7 +334,7 @@ bench_status=0
   -operation="$operation_count" \
   -read_write_ratio=0 \
   -record_length="$payload_size_bytes" \
-  -report_intervals="${BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS:-1}" \
+  -report_intervals="${BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS:-0}" \
   >"$bench_log" 2>&1 || bench_status=$?
 
 if [[ "$allocation_started" == true ]]; then
