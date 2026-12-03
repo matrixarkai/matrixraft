@@ -4427,6 +4427,21 @@ impl DurablePeer {
         }
     }
     pub fn step(&mut self, bytes: &[u8]) -> Result<(), RaftError> {
+        self.step_packet(bytes, None)
+    }
+
+    /// Process an owned transport frame. Checkpoint fragments can reuse the
+    /// frame's payload allocation while writing the received bytes to storage.
+    pub fn step_owned(&mut self, bytes: Vec<u8>) -> Result<(), RaftError> {
+        let bytes = prost::bytes::Bytes::from(bytes);
+        self.step_packet(bytes.as_ref(), Some(&bytes))
+    }
+
+    fn step_packet(
+        &mut self,
+        bytes: &[u8],
+        owned: Option<&prost::bytes::Bytes>,
+    ) -> Result<(), RaftError> {
         self.healthy()?;
         self.membership_recovered()?;
         if bytes.len() > LIMIT {
@@ -4437,7 +4452,12 @@ impl DurablePeer {
             return Err(invalid("peer packet identity or encoding mismatch"));
         }
         if matches!(version, 2 | 3 | 5 | 6) {
-            let part = snapshot_stream::Fragment::decode(original_message).map_err(invalid)?;
+            let part = if let Some(owned) = owned {
+                snapshot_stream::Fragment::decode(owned.slice_ref(original_message))
+            } else {
+                snapshot_stream::Fragment::decode(original_message)
+            }
+            .map_err(invalid)?;
             if part.file_backed != matches!(version, 3 | 6)
                 || part.promotion_policy != (version >= 5)
             {

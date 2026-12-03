@@ -229,20 +229,20 @@ fn drive_isolated(
                     .step(&packet.bytes)
                     .unwrap();
             }
+            let packet_len = packet.bytes.len();
             let before = ALLOCATED.load(std::sync::atomic::Ordering::Relaxed);
             peers
                 .get_mut(&packet.to)
                 .unwrap()
-                .step(&packet.bytes)
+                .step_owned(packet.bytes)
                 .unwrap();
             let allocated = ALLOCATED.load(std::sync::atomic::Ordering::Relaxed) - before;
-            if version == 3 && packet.bytes.len() >= 1024 * 1024 {
-                // Envelope and fragment each own one decoded buffer. Reject
-                // extra payload copies or a separate duplicate-read allocation.
+            if version == 3 && packet_len >= 1024 * 1024 {
+                // The owned frame supplies the decoded bytes. A duplicate can
+                // still need one scratch read to compare the stored payload.
                 assert!(
-                    allocated < 2 * packet.bytes.len() + 8192,
-                    "duplicate packet of {} bytes allocated {allocated}",
-                    packet.bytes.len()
+                    allocated < packet_len + 8192,
+                    "duplicate packet of {packet_len} bytes allocated {allocated}",
                 );
             }
         }
