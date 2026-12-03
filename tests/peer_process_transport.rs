@@ -798,8 +798,9 @@ fn peer_transport_child() {
             let mut transfer_observed_us = None;
             let mut transfer_probe_us = None;
             let mut transfer_probe_started = None;
+            let mut transfer_probe_index = None;
             let has_handoff_probe = handoff_probe.is_some();
-            let expected_applied = applied_before + direct_count + usize::from(has_handoff_probe);
+            let expected_applied = applied_before + direct_count;
             let overlap_replies = write && overlap_write_replies;
             assert!(!overlap_replies || early.is_some());
             let direct_traffic = direct.then(|| {
@@ -814,7 +815,7 @@ fn peer_transport_child() {
                         transfer_observed_us = Some(ready_started.unwrap().elapsed().as_micros());
                         if let Some(payload) = handoff_probe.take() {
                             transfer_probe_started = Some(Instant::now());
-                            peer.propose(payload).unwrap();
+                            transfer_probe_index = Some(peer.propose(payload).unwrap().index);
                             queue.extend(collect_ready(
                                 &mut peer,
                                 &mut applied,
@@ -833,7 +834,11 @@ fn peer_transport_child() {
                         read_quorum_us = Some(ready_started.unwrap().elapsed().as_micros());
                         send_frame(&mut stream, Some(CONFIRMED_READ), &[]);
                     }
-                    if !acknowledged && applied.len() == expected_applied {
+                    let probe_applied =
+                        transfer_probe_index.is_some_and(|index| peer.applied_index() >= index);
+                    if !acknowledged
+                        && (probe_applied || (write && applied.len() == expected_applied))
+                    {
                         post_ready_us = ready_finished.unwrap().elapsed().as_micros() as u64;
                         transfer_probe_us =
                             transfer_probe_started.map(|at| at.elapsed().as_micros());
@@ -904,10 +909,7 @@ fn peer_transport_child() {
                         }
                     }
                 }
-                assert!(
-                    acknowledged
-                        && (!(write || has_handoff_probe) || applied.len() == expected_applied)
-                );
+                assert!(acknowledged && (!write || applied.len() == expected_applied));
                 (traffic.packets, traffic.encoded_bytes)
             });
             if std::env::var_os("MATRIXRAFT_BENCH_DIRECT_LEARNER").is_some()
