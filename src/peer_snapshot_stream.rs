@@ -1070,56 +1070,58 @@ impl Stream {
         if let Some(ack) = self.ack.take() {
             parts.push(ack);
         }
-        let mut recipients: Vec<_> = self.sending.keys().copied().collect();
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+
         // Rotate data priority even when a shared quota refills between polls.
         // Deferred recipients retain their own windows and control traffic.
-        let start = recipients.partition_point(|to| *to <= self.last_data_to);
-        recipients.rotate_left(start);
+        let last = self.last_data_to;
+        let ranges = [(Excluded(last), Unbounded), (Unbounded, Included(last))];
         let mut data_sent = false;
-        for to in recipients {
-            let sending = self.sending.get_mut(&to).unwrap();
-            if sending.ready {
-                let end = (sending.offset + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
-                if !data_sent && Self::reserve(&self.send_quota, end - sending.offset)? {
-                    let part = Fragment {
-                        offset: sending.offset as u64,
-                        ..sending.identity.clone()
-                    };
-                    let size = end - sending.offset;
-                    if part.file_backed {
-                        file_packet = Some((
-                            parts.len(),
-                            PeerPacket {
-                                to,
-                                bytes: sending.bytes.encode_file_fragment(
-                                    &part,
-                                    group,
-                                    sending.offset,
-                                    size,
-                                    self.packet_reserve,
-                                )?,
-                            },
-                        ));
-                    } else {
-                        parts.push(Fragment {
-                            data: sending.bytes.fragment(sending.offset, size)?,
-                            ..part
-                        });
-                    }
-                    sending.ready = false;
-                    sending.locally_deferred = false;
-                    sending.probe_ready = false;
-                    self.last_data_to = to;
-                    data_sent = true;
-                } else {
-                    sending.locally_deferred = true;
-                    if sending.probe_ready {
-                        parts.push(Fragment {
+        for range in ranges {
+            for (&to, sending) in self.sending.range_mut(range) {
+                if sending.ready {
+                    let end = (sending.offset + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
+                    if !data_sent && Self::reserve(&self.send_quota, end - sending.offset)? {
+                        let part = Fragment {
                             offset: sending.offset as u64,
-                            ack: true,
                             ..sending.identity.clone()
-                        });
+                        };
+                        let size = end - sending.offset;
+                        if part.file_backed {
+                            file_packet = Some((
+                                parts.len(),
+                                PeerPacket {
+                                    to,
+                                    bytes: sending.bytes.encode_file_fragment(
+                                        &part,
+                                        group,
+                                        sending.offset,
+                                        size,
+                                        self.packet_reserve,
+                                    )?,
+                                },
+                            ));
+                        } else {
+                            parts.push(Fragment {
+                                data: sending.bytes.fragment(sending.offset, size)?,
+                                ..part
+                            });
+                        }
+                        sending.ready = false;
+                        sending.locally_deferred = false;
                         sending.probe_ready = false;
+                        self.last_data_to = to;
+                        data_sent = true;
+                    } else {
+                        sending.locally_deferred = true;
+                        if sending.probe_ready {
+                            parts.push(Fragment {
+                                offset: sending.offset as u64,
+                                ack: true,
+                                ..sending.identity.clone()
+                            });
+                            sending.probe_ready = false;
+                        }
                     }
                 }
             }
