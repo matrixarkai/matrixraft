@@ -346,13 +346,18 @@ struct Sending {
 struct Receiving {
     identity: Fragment,
     file: File,
+    staged: Option<(tempfile::TempPath, Vec<u8>)>,
     length: u64,
     idle: u8,
 }
 impl Receiving {
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.length))?;
-        self.file.write_all(bytes)?;
+        let prefix_len = self.staged.as_ref().map_or(0, |(_, prefix)| prefix.len());
+        let skip = (prefix_len as u64).saturating_sub(self.length) as usize;
+        self.file.seek(SeekFrom::Start(
+            self.length.saturating_sub(prefix_len as u64),
+        ))?;
+        self.file.write_all(&bytes[skip..])?;
         self.length += bytes.len() as u64;
         Ok(())
     }
@@ -362,7 +367,18 @@ impl Receiving {
         bytes: &[u8],
         scratch: &mut Vec<u8>,
     ) -> std::io::Result<bool> {
-        self.file.seek(SeekFrom::Start(offset))?;
+        let prefix = self
+            .staged
+            .as_ref()
+            .map_or(&[][..], |(_, bytes)| bytes.as_slice());
+        let prefix_len = prefix.len() as u64;
+        let head = prefix_len.saturating_sub(offset).min(bytes.len() as u64) as usize;
+        if head != 0 && bytes[..head] != prefix[offset as usize..offset as usize + head] {
+            return Ok(false);
+        }
+        self.file
+            .seek(SeekFrom::Start(offset.saturating_sub(prefix_len)))?;
+        let bytes = &bytes[head..];
         scratch.resize(bytes.len(), 0);
         self.file.read_exact(scratch)?;
         Ok(scratch.as_slice() == bytes)
@@ -371,6 +387,24 @@ impl Receiving {
         mut self,
         directory: &Path,
     ) -> Result<(Message, Arc<checkpoint_file::Blob>), RaftError> {
+        if let Some((path, prefix)) = self.staged.take() {
+            let length = self.length - prefix.len() as u64;
+            if self.length != self.identity.total
+                || self.file.metadata().map_err(storage_error)?.len() != length
+            {
+                return Err(storage_error("file transfer length mismatch"));
+            }
+            let message = Self::decode_file_metadata(&prefix[..12], &prefix[12..])?;
+            self.file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
+            let checksum = checkpoint_file::scan(&mut self.file, length, None)?;
+            if checksum != self.identity.checksum {
+                return Err(invalid("file checkpoint payload checksum mismatch"));
+            }
+            let temporary = tempfile::NamedTempFile::from_parts(self.file, path);
+            let payload =
+                checkpoint_file::Blob::publish_staged(directory, temporary, length, checksum)?;
+            return Ok((message, payload));
+        }
         if self.length != self.identity.total
             || self.file.metadata().map_err(storage_error)?.len() != self.length
         {
@@ -385,13 +419,7 @@ impl Receiving {
         }
         let mut bytes = vec![0; len];
         self.file.read_exact(&mut bytes).map_err(storage_error)?;
-        if digest(&bytes) != u64::from_be_bytes(header[4..].try_into().unwrap()) {
-            return Err(invalid("file checkpoint envelope checksum mismatch"));
-        }
-        let message = Message::decode(bytes.as_slice()).map_err(invalid)?;
-        if message.encode_to_vec() != bytes || !message.get_snapshot().data.is_empty() {
-            return Err(invalid("invalid file checkpoint metadata encoding"));
-        }
+        let message = Self::decode_file_metadata(&header, &bytes)?;
         let payload = checkpoint_file::Blob::capture(
             directory,
             &mut self.file,
@@ -401,6 +429,16 @@ impl Receiving {
             return Err(invalid("file checkpoint payload checksum mismatch"));
         }
         Ok((message, payload))
+    }
+    fn decode_file_metadata(header: &[u8], bytes: &[u8]) -> Result<Message, RaftError> {
+        if digest(bytes) != u64::from_be_bytes(header[4..].try_into().unwrap()) {
+            return Err(invalid("file checkpoint envelope checksum mismatch"));
+        }
+        let message = Message::decode(bytes).map_err(invalid)?;
+        if message.encode_to_vec() != bytes || !message.get_snapshot().data.is_empty() {
+            return Err(invalid("invalid file checkpoint metadata encoding"));
+        }
+        Ok(message)
     }
     fn finish(mut self) -> Result<Vec<u8>, RaftError> {
         if self.length != self.identity.total
@@ -855,10 +893,33 @@ impl Stream {
             // commit. Its lifetime ends on completion, expiry, error or drop.
             self.ack = None;
             self.receiving = None;
-            let file = tempfile::tempfile_in(&self.spool_directory).map_err(storage_error)?;
+            let prefix = if part.file_backed && part.data.len() >= 12 {
+                let length = u32::from_be_bytes(part.data[..4].try_into().unwrap()) as usize;
+                (1..=4096)
+                    .contains(&length)
+                    .then(|| part.data.get(..12 + length))
+                    .flatten()
+            } else {
+                None
+            };
+            let (file, staged) = if let Some(prefix) = prefix {
+                std::fs::create_dir_all(&self.payload_directory).map_err(storage_error)?;
+                let temporary = tempfile::Builder::new()
+                    .prefix("blob-")
+                    .tempfile_in(&self.payload_directory)
+                    .map_err(storage_error)?;
+                let (file, path) = temporary.into_parts();
+                (file, Some((path, prefix.to_vec())))
+            } else {
+                (
+                    tempfile::tempfile_in(&self.spool_directory).map_err(storage_error)?,
+                    None,
+                )
+            };
             self.receiving = Some(Receiving {
                 identity: part.identity(),
                 file,
+                staged,
                 length: 0,
                 idle: 0,
             });
@@ -2482,7 +2543,16 @@ mod file_tests {
             if part.offset > 0 {
                 part.corrupt_byte(0);
             }
+            let offset = part.offset;
             let mut result = receiver.receive(part, &[1, 2, 3]);
+            if offset == 0 {
+                let receiving = receiver.receiving.as_ref().unwrap();
+                let (_, prefix) = receiving.staged.as_ref().unwrap();
+                assert_eq!(
+                    receiving.file.metadata().unwrap().len(),
+                    receiving.length - prefix.len() as u64
+                );
+            }
             if receiver.finishing.is_some() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while receiver.finishing.is_some() {
