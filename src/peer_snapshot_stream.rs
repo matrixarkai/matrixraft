@@ -155,9 +155,10 @@ impl Fragment {
         let mut metadata = self.clone();
         metadata.data = Default::default();
         let metadata_len = metadata.encoded_len();
-        let suffix_len = 2 * (usize::from(self.ack)
-            + usize::from(self.file_backed)
-            + usize::from(self.promotion_policy));
+        let suffix_len = 2
+            * (usize::from(self.ack)
+                + usize::from(self.file_backed)
+                + usize::from(self.promotion_policy));
         let prefix_len = metadata_len - suffix_len;
         let mut encoded = [0; 128];
         metadata.encode(&mut encoded.as_mut_slice()).unwrap();
