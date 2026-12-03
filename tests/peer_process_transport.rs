@@ -1027,6 +1027,14 @@ impl Drop for Voter {
     }
 }
 impl Voter {
+    #[cfg(target_os = "linux")]
+    fn read_lease_value(&self) -> Vec<u8> {
+        self.with_connection(|stream| {
+            send(stream, &Request::ReadLease);
+            receive_frame(stream).unwrap()
+        })
+    }
+
     fn stop(&mut self) {
         if let Some(control) = self.child.stdin.take() {
             drop(control);
@@ -2636,12 +2644,7 @@ fn three_voter_read_lease_measurements() {
             .collect::<Vec<_>>()
     };
     let before = wal_sizes();
-    let read = || {
-        leader.with_connection(|stream| {
-            send(stream, &Request::ReadLease);
-            receive_frame(stream).unwrap()
-        })
-    };
+    let read = || leader.read_lease_value();
     assert!(read().is_empty());
     let acquisition = Instant::now();
     let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
@@ -2689,6 +2692,73 @@ fn three_voter_read_lease_measurements() {
         traffic.packets,
         traffic.encoded_bytes,
     );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_paused_leader_does_not_serve_an_expired_lease_after_failover() {
+    let directory = tempfile::tempdir().unwrap();
+    let voters: Vec<_> = (1..=3)
+        .map(|id| Voter::start(directory.path(), id, 3))
+        .collect();
+    let old = &voters[0];
+    let replacement = &voters[1];
+    let first = b"before pause".to_vec();
+    let second = b"after failover".to_vec();
+    deliver(&voters, old.request(Request::Campaign).packets);
+    deliver(
+        &voters,
+        old.request(Request::Propose(first.clone())).packets,
+    );
+    deliver(&voters, old.request(Request::BeginReadLease).packets);
+    assert_eq!(old.read_lease_value(), first);
+
+    let pid = old.child.id().to_string();
+    let signal = |kind: &str| {
+        assert!(Command::new("kill")
+            .args([kind, pid.as_str()])
+            .status()
+            .unwrap()
+            .success());
+    };
+    signal("-STOP");
+    // Wait out both the leader's deadline and the voters' longer grant fences.
+    std::thread::sleep(Duration::from_secs(1));
+    deliver_excluding(
+        &voters,
+        replacement.request(Request::ForceCampaign).packets,
+        Some(1),
+    );
+    deliver_excluding(
+        &voters,
+        replacement
+            .request(Request::Propose(second.clone()))
+            .packets,
+        Some(1),
+    );
+    assert_eq!(
+        replacement.request(Request::Inspect).applied,
+        vec![first.clone(), second.clone()]
+    );
+
+    signal("-CONT");
+    // No election or replication packets from the replacement have reached
+    // this process. The elapsed clock alone must invalidate the old lease.
+    assert_eq!(old.request(Request::Inspect).applied, vec![first.clone()]);
+    assert!(old.read_lease_value().is_empty());
+
+    deliver_excluding(
+        &voters,
+        replacement.request(Request::BeginReadLease).packets,
+        Some(1),
+    );
+    assert_eq!(replacement.read_lease_value(), second);
+    for _ in 0..200 / election_tick_millis() {
+        deliver(&voters, replacement.request(Request::Tick).packets);
+    }
+    for voter in &voters {
+        assert_application_history(voter, &[first.clone(), second.clone()]);
+    }
 }
 
 #[test]
