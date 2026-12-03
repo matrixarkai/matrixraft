@@ -6544,7 +6544,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn receive_buffer_reuse_still_rejects_noncanonical_packets() {
         use super::*;
         let dir = tempfile::tempdir().unwrap();
