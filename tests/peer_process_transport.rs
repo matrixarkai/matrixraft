@@ -274,18 +274,23 @@ fn receive_next<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> Optio
     receive_frame(stream).map(|bytes| serde_json::from_slice(&bytes).unwrap())
 }
 fn receive_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    receive_frame_into(stream, &mut bytes).then_some(bytes)
+}
+
+fn receive_frame_into(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> bool {
     let mut size = [0; 4];
     match stream.read_exact(&mut size[..1]) {
         Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return false,
         Err(error) => panic!("read voter frame: {error}"),
     }
     stream.read_exact(&mut size[1..]).unwrap();
     let size = u32::from_be_bytes(size) as usize;
     assert!(size <= 8 * 1024 * 1024);
-    let mut bytes = vec![0; size];
-    stream.read_exact(&mut bytes).unwrap();
-    Some(bytes)
+    bytes.resize(size, 0);
+    stream.read_exact(bytes).unwrap();
+    true
 }
 fn configure_stream(stream: &TcpStream) {
     stream.set_nodelay(true).unwrap();
@@ -616,18 +621,17 @@ fn peer_transport_child() {
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
+    let mut frame = Vec::new();
     for connection in listener.incoming() {
         let mut stream = connection.unwrap();
         configure_stream(&stream);
         loop {
             let http = lease_http && lease_http_fixture::is_request(&stream);
-            let mut frame = if http {
-                Vec::new()
-            } else if let Some(frame) = receive_frame(&mut stream) {
-                frame
-            } else {
+            if http {
+                frame.clear();
+            } else if !receive_frame_into(&mut stream, &mut frame) {
                 break;
-            };
+            }
             let binary = matches!(
                 frame.first(),
                 Some(
@@ -650,12 +654,12 @@ fn peer_transport_child() {
                 }
             } else if binary {
                 match frame.remove(0) {
-                    BINARY_PROPOSE => Request::Propose(frame),
-                    BINARY_STEP => Request::Step(frame),
+                    BINARY_PROPOSE => Request::Propose(std::mem::take(&mut frame)),
+                    BINARY_STEP => Request::Step(std::mem::take(&mut frame)),
                     BINARY_DIRECT_TICK => Request::DirectTick,
                     BINARY_TICK => Request::Tick,
                     BINARY_DRAIN_DIRECT_REPLIES => Request::DrainDirectReplies,
-                    BINARY_DIRECT_PROPOSE => Request::DirectPropose(frame),
+                    BINARY_DIRECT_PROPOSE => Request::DirectPropose(std::mem::take(&mut frame)),
                     BINARY_DIRECT_GROUP => Request::DirectProposeGroup(
                         <DirectGroup as prost::Message>::decode(frame.as_slice())
                             .unwrap()
@@ -816,7 +820,14 @@ fn peer_transport_child() {
                         peer.propose(bytes).unwrap();
                     }
                 }
-                Request::Step(bytes) => peer.step_owned(bytes).unwrap(),
+                Request::Step(mut bytes) => {
+                    if binary {
+                        peer.step_reusing_buffer(&mut bytes).unwrap();
+                        frame = bytes;
+                    } else {
+                        peer.step_owned(bytes).unwrap();
+                    }
+                }
                 Request::DriveTransfer { packet, probe } => {
                     peer.step(&packet).unwrap();
                     handoff_probe = probe;
