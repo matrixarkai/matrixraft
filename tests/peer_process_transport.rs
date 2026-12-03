@@ -2573,16 +2573,16 @@ fn report_write_quorum_latency(commit_times: &mut [QuorumMeasurement]) -> u128 {
 #[test]
 #[ignore = "run explicitly to measure three-voter writes around leader failover"]
 fn three_voter_write_failover_measurements() {
-    run_write_failover_measurements(3);
+    run_write_failover_measurements(3, benchmark_payload_bytes());
 }
 
 #[test]
 #[ignore = "run explicitly to measure five-voter writes around leader failover"]
 fn five_voter_write_failover_measurements() {
-    run_write_failover_measurements(5);
+    run_write_failover_measurements(5, benchmark_payload_bytes());
 }
 
-fn run_write_failover_measurements(count: u64) {
+fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let root = tempfile::tempdir().unwrap();
     let start = |id| Voter::start(root.path(), id, count);
     let mut voters: Vec<_> = (1..=count).map(start).collect();
@@ -2593,13 +2593,13 @@ fn run_write_failover_measurements(count: u64) {
     let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
     let mut state = 0x6a09_e667_f3bc_c909_u64;
     let mut payload = |value| {
-        let mut bytes = vec![value; 4096];
+        let mut bytes = vec![value; payload_bytes];
         if random_payloads {
-            for chunk in bytes.as_chunks_mut::<8>().0 {
+            for chunk in bytes.chunks_mut(8) {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;
-                chunk.copy_from_slice(&state.to_le_bytes());
+                chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
             }
         }
         bytes
@@ -2839,7 +2839,7 @@ fn three_voter_single_key_write_measurements() {
     run_durable_batch(3, 4096, 256, 1, false, false);
 }
 
-fn five_voter_payload_bytes() -> usize {
+fn benchmark_payload_bytes() -> usize {
     std::env::var("MATRIXRAFT_BENCH_PAYLOAD_BYTES").map_or(4096, |value| {
         value
             .parse::<usize>()
@@ -2860,13 +2860,13 @@ fn five_voter_single_key_write_measurements() {
             .filter(|count| (1..=512).contains(count))
             .expect("MATRIXRAFT_BENCH_PROPOSALS must be between 1 and 512")
     });
-    run_durable_batch(5, five_voter_payload_bytes(), proposals, 1, false, false);
+    run_durable_batch(5, benchmark_payload_bytes(), proposals, 1, false, false);
 }
 
 #[test]
 #[ignore = "run explicitly to measure grouped five-voter writes"]
 fn five_voter_grouped_write_measurements() {
-    run_durable_batch(5, five_voter_payload_bytes(), 512, 16, true, true);
+    run_durable_batch(5, benchmark_payload_bytes(), 512, 16, true, true);
 }
 
 #[test]
@@ -2879,7 +2879,7 @@ fn five_voter_coalesced_write_measurements() {
             .filter(|sets| (1..=256).contains(sets))
             .expect("MATRIXRAFT_BENCH_WRITE_SETS must be between 1 and 256")
     });
-    run_durable_batch(5, five_voter_payload_bytes(), sets * 16, 16, true, false);
+    run_durable_batch(5, benchmark_payload_bytes(), sets * 16, 16, true, false);
 }
 
 #[test]
