@@ -2712,9 +2712,14 @@ fn three_voter_read_lease_measurements() {
     let http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
     assert!(!fresh || http);
+    let count = match std::env::var("MATRIXRAFT_BENCH_HTTP_READ_VOTERS").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("3") => 3,
+        Ok("5") => 5,
+        _ => panic!("MATRIXRAFT_BENCH_HTTP_READ_VOTERS must be 3 or 5"),
+    };
     let directory = tempfile::tempdir().unwrap();
-    let voters: Vec<_> = (1..=3)
-        .map(|id| Voter::start(directory.path(), id, 3))
+    let voters: Vec<_> = (1..=count)
+        .map(|id| Voter::start(directory.path(), id, count))
         .collect();
     let leader = &voters[0];
     deliver(&voters, leader.request(Request::Campaign).packets);
@@ -2836,7 +2841,7 @@ fn three_voter_read_lease_measurements() {
         "lease_reads"
     };
     println!(
-        "{mode}={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http}",
+        "{mode}={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http} voters={count}",
         timings[(READS - 1) / 2].as_micros(),
         timings[(READS * 99).div_ceil(100) - 1].as_micros(),
         traffic.packets,

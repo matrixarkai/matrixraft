@@ -1172,6 +1172,9 @@ Set `MATRIXRAFT_BENCH_LEASE_HTTP=1` to use the benchmark's HTTP/JSON read
 endpoint. The ignored `external_lease_http_read_measurements` test runs the
 same client against an already seeded endpoint specified as
 `MATRIXRAFT_BENCH_LEASE_HTTP_TARGET=host:port`.
+Set `MATRIXRAFT_BENCH_HTTP_READ_VOTERS=5` to run the same fixture with five
+voter processes. The default is three.
+
 Set `MATRIXRAFT_BENCH_HTTP_FRESH_READS=1` with the HTTP mode to require a
 fresh quorum for each read. The same client, application storage, and pacing
 options apply. No read lease is acquired in this mode.
