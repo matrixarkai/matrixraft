@@ -819,12 +819,22 @@ fn encode_envelope_reserved(
     message: &impl ProstMessage,
     reserve: usize,
 ) -> Result<Vec<u8>, RaftError> {
+    let mut bytes = encode_envelope_prefix(version, group, message.encoded_len(), reserve)?;
+    message.encode(&mut bytes).map_err(invalid)?;
+    Ok(bytes)
+}
+
+fn encode_envelope_prefix(
+    version: u32,
+    group: u64,
+    message_len: usize,
+    reserve: usize,
+) -> Result<Vec<u8>, RaftError> {
     let header = Packet {
         version,
         group,
         message: Default::default(),
     };
-    let message_len = message.encoded_len();
     let size = header.encoded_len()
         + if message_len == 0 {
             0
@@ -837,8 +847,8 @@ fn encode_envelope_reserved(
     let mut bytes = Vec::with_capacity(size + reserve);
     header.encode(&mut bytes).map_err(invalid)?;
     if message_len != 0 {
-        // Embedded messages and byte fields share the length-delimited wire format.
-        prost::encoding::message::encode(3, message, &mut bytes);
+        prost::encoding::encode_key(3, prost::encoding::WireType::LengthDelimited, &mut bytes);
+        prost::encoding::encode_varint(message_len as u64, &mut bytes);
     }
     Ok(bytes)
 }
