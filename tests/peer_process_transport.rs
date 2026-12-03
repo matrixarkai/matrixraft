@@ -3332,7 +3332,18 @@ fn five_voter_read_index_measurements() {
         .request(Request::PollReads(request.reads.clone()))
         .reads
         .is_empty());
-    deliver(&voters, request.packets);
+    let (reachable, withheld): (Vec<_>, Vec<_>) =
+        request.packets.into_iter().partition(|(to, _)| *to == 2);
+    assert!(!reachable.is_empty() && !withheld.is_empty());
+    deliver(&voters, reachable);
+    assert!(
+        leader
+            .request(Request::PollReads(request.reads.clone()))
+            .reads
+            .is_empty(),
+        "a leader and one follower cannot confirm a five-voter read",
+    );
+    deliver(&voters, withheld);
     assert_eq!(
         leader
             .request(Request::PollReads(request.reads.clone()))
