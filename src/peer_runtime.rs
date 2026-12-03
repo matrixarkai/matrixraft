@@ -4330,8 +4330,16 @@ impl DurablePeer {
         };
         self.pending_reads.insert(read.token, read);
         self.deferred_reads.push_back(self.read_sequence);
-        self.dispatch_deferred_reads()?;
+        if !self.batch_read_dispatch() {
+            self.dispatch_deferred_reads()?;
+        }
         Ok(self.read_sequence)
+    }
+
+    fn batch_read_dispatch(&self) -> bool {
+        self.read_limit > 1
+            && !self.raw.raft.prs().is_singleton()
+            && self.raw.raft.read_only.option == ReadOnlyOption::Safe
     }
 
     fn dispatch_deferred_reads(&mut self) -> Result<(), RaftError> {
@@ -4351,14 +4359,39 @@ impl DurablePeer {
         }
         // The core drops read requests until this term has committed. Keep
         // their admission order locally until the core can retain them.
+        let batch = self.batch_read_dispatch();
+        let mut broadcast = false;
         while let Some(token) = self.deferred_reads.pop_front() {
             if let Some(read) = self
                 .pending_reads
                 .get(&token)
                 .filter(|read| read.term == term)
             {
-                self.raw.read_index(read.context().to_vec());
+                let context = read.context().to_vec();
+                if batch {
+                    // Register each independent token in quorum order before
+                    // sending the heartbeat for the newest token.
+                    let mut message = Message::default();
+                    message.set_msg_type(MessageType::MsgReadIndex);
+                    message.set_entries(
+                        vec![Entry {
+                            data: context.into(),
+                            ..Entry::default()
+                        }]
+                        .into(),
+                    );
+                    let raft = &mut self.raw.raft;
+                    let committed = raft.raft_log.committed;
+                    let local = raft.id;
+                    raft.read_only.add_request(committed, message, local);
+                    broadcast = true;
+                } else {
+                    self.raw.read_index(context);
+                }
             }
+        }
+        if broadcast {
+            self.raw.raft.bcast_heartbeat();
         }
         Ok(())
     }
@@ -4882,6 +4915,9 @@ impl DurablePeer {
                     .as_ref()
                     .is_none_or(|pipeline| !pipeline.active()))
                 || self.raw.has_ready()
+                || (!self.deferred_reads.is_empty()
+                    && self.is_leader()
+                    && self.raw.raft.commit_to_current_term())
                 || (self.apply_pipeline.is_none() && self.pending_apply > self.applied_index())
                 || self.apply_pipeline.as_ref().is_some_and(|pipeline| {
                     pipeline.dirty()
