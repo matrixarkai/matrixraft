@@ -2631,7 +2631,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let probe_interval = Duration::from_millis(100);
     let probe = payload(0x5a);
     let mut attempts = 0;
-    let (leader, first_ack) = (0..=60)
+    let (leader, probe_started, probe_latency) = (0..=60)
         .find_map(|slot| {
             let deadline = failed_at + probe_interval * slot;
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -2650,15 +2650,19 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                 let started = failed_at.elapsed();
                 voters[index]
                     .try_direct_write(std::slice::from_ref(&probe), false)
-                    .map(|(measurement, _)| (index, started + measurement.client_time))
+                    .map(|(measurement, _)| (index, started, measurement.client_time))
             })
         })
         .expect("a surviving voter must acknowledge a write after election");
     expected.push(probe);
+    let first_ack = probe_started + probe_latency;
     println!(
-        "failed_voter=1 replacement={} tick_ms={tick_ms} stop_us={stop_us} first_write_ack_us={} probe_attempts={attempts}",
+        "failed_voter=1 replacement={} tick_ms={tick_ms} stop_us={stop_us} first_write_ack_us={} probe_attempts={attempts} \
+         successful_probe_start_us={} successful_probe_latency_us={}",
         leader + 1,
         first_ack.as_micros(),
+        probe_started.as_micros(),
+        probe_latency.as_micros(),
     );
 
     voters[leader].request(Request::CloseDirectPeers);
