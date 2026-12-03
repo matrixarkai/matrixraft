@@ -108,6 +108,7 @@ enum Request {
     SuppressDirectVoter(Option<u64>),
     Tick,
     DirectTick,
+    DrainDirectReplies,
     AddWitness(u64),
     AddAutomaticLearner(u64),
     ProposeCommand(Vec<u8>),
@@ -194,6 +195,7 @@ const BINARY_DIRECT_GROUP: u8 = 0x83;
 const BINARY_DIRECT_BATCH: u8 = 0x84;
 const BINARY_DIRECT_TICK: u8 = 0x85;
 const BINARY_TICK: u8 = 0x86;
+const BINARY_DRAIN_DIRECT_REPLIES: u8 = 0x87;
 
 #[derive(prost::Message)]
 struct DirectGroup {
@@ -489,6 +491,8 @@ fn peer_transport_child() {
     let root = Path::new(&root);
     let roles = std::env::var("MATRIXRAFT_PROCESS_TEST_ROLES").as_deref() == Ok("1");
     let learner_bootstrap = std::env::var_os("MATRIXRAFT_BENCH_LEARNER_BOOTSTRAP").is_some();
+    let overlap_write_replies =
+        std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES").is_some();
     let options = PeerOptions {
         group_id: 31,
         node_id: id,
@@ -526,6 +530,12 @@ fn peer_transport_child() {
         let tick_ms = election_tick_millis() as usize;
         let tuning = PeerTuning {
             election_tick: 1000 / tick_ms,
+            // Each benchmark worker exchanges one request at a time.
+            max_inflight_msgs: if overlap_write_replies {
+                1
+            } else {
+                PeerTuning::default().max_inflight_msgs
+            },
             max_pending_reads: benchmark_read_width(),
             heartbeat_tick: 200 / tick_ms,
             wal_preallocate_bytes,
@@ -570,6 +580,7 @@ fn peer_transport_child() {
                         | &BINARY_DIRECT_BATCH
                         | &BINARY_DIRECT_TICK
                         | &BINARY_TICK
+                        | &BINARY_DRAIN_DIRECT_REPLIES
                 )
             );
             let request = if binary {
@@ -578,6 +589,7 @@ fn peer_transport_child() {
                     BINARY_STEP => Request::Step(frame),
                     BINARY_DIRECT_TICK => Request::DirectTick,
                     BINARY_TICK => Request::Tick,
+                    BINARY_DRAIN_DIRECT_REPLIES => Request::DrainDirectReplies,
                     BINARY_DIRECT_PROPOSE => Request::DirectPropose(frame),
                     BINARY_DIRECT_GROUP => Request::DirectProposeGroup(
                         <DirectGroup as prost::Message>::decode(frame.as_slice())
@@ -621,6 +633,7 @@ fn peer_transport_child() {
                 || matches!(
                     &request,
                     Request::DirectTick
+                        | Request::DrainDirectReplies
                         | Request::TransferLeader { direct: true, .. }
                         | Request::DriveTransfer { .. }
                 );
@@ -742,6 +755,7 @@ fn peer_transport_child() {
                 | Request::AppliedCount
                 | Request::InspectMembership => {}
                 Request::Tick | Request::DirectTick => peer.tick().unwrap(),
+                Request::DrainDirectReplies => {}
                 Request::AddWitness(id) => {
                     peer.propose_membership_auto(MembershipChange::AddWitness(id))
                         .unwrap();
@@ -783,6 +797,8 @@ fn peer_transport_child() {
             let mut transfer_probe_started = None;
             let has_handoff_probe = handoff_probe.is_some();
             let expected_applied = applied_before + direct_count + usize::from(has_handoff_probe);
+            let overlap_replies = write && overlap_write_replies;
+            assert!(!overlap_replies || early.is_some());
             let direct_traffic = direct.then(|| {
                 assert!(!write || binary, "direct writes require two binary replies");
                 let mut queue: VecDeque<_> = std::mem::take(&mut packets).into();
@@ -835,7 +851,18 @@ fn peer_transport_child() {
                         worker.pending.load(Ordering::Relaxed) > 0
                             && queue.front().is_none_or(|(to, _)| *to != id)
                     }) {
-                        let (bytes, reply) = worker.receive.recv().unwrap();
+                        let (bytes, reply) = if overlap_replies
+                            && acknowledged
+                            && worker.pending.load(Ordering::Relaxed) <= count as usize * 4
+                        {
+                            match worker.receive.try_recv() {
+                                Ok(reply) => reply,
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(error) => panic!("replication workers disconnected: {error}"),
+                            }
+                        } else {
+                            worker.receive.recv().unwrap()
+                        };
                         worker.pending.fetch_sub(1, Ordering::Relaxed);
                         traffic.packets += 1;
                         assert!(traffic.packets <= 10_000, "direct exchange did not settle");
@@ -1109,7 +1136,11 @@ impl Voter {
     }
 
     fn direct_tick(&self) -> ReplicationTraffic {
-        let reply = self.with_connection(|stream| exchange_binary(stream, BINARY_DIRECT_TICK, &[]));
+        self.direct_control(BINARY_DIRECT_TICK)
+    }
+
+    fn direct_control(&self, command: u8) -> ReplicationTraffic {
+        let reply = self.with_connection(|stream| exchange_binary(stream, command, &[]));
         assert!(reply.packets.is_empty());
         ReplicationTraffic {
             packets: reply.direct_packets as usize,
@@ -2058,6 +2089,12 @@ fn run_durable_batch(
     }
     let workload_elapsed = workload_start.elapsed();
     report_benchmark_boundary("workload", "end");
+    if direct && std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES").is_some() {
+        let drained = voters[0].direct_control(BINARY_DRAIN_DIRECT_REPLIES);
+        traffic.packets += drained.packets;
+        traffic.encoded_bytes += drained.encoded_bytes;
+        report_benchmark_boundary("replication_drain", "end");
+    }
     if let Some(paths) = process_counters {
         for path in &paths {
             std::fs::OpenOptions::new()
