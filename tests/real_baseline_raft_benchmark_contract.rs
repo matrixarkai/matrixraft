@@ -1892,6 +1892,21 @@ fn production_benchmark_rejects_non_executable_binary_provenance() {
 
 #[cfg(unix)]
 #[test]
+fn external_runner_resolves_a_relative_harness_before_recording_provenance() {
+    let directory = tempfile::tempdir_in(".").unwrap();
+    let harness = make_fake_baseline_raft_harness(directory.path());
+    let path = PathBuf::from(directory.path().file_name().unwrap())
+        .join("bin")
+        .join(harness.file_name().unwrap());
+    let runner = ExternalBaselineRaftRunner::new(&path, Some(directory.path()), "release").unwrap();
+
+    let recorded = PathBuf::from(runner.binary_path().unwrap());
+    assert!(recorded.is_absolute());
+    assert_eq!(recorded, std::path::absolute(path).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
 fn production_benchmark_rejects_relative_binary_provenance() {
     let root = temp_dir("relative-binary-provenance");
     make_fake_baseline_raft_harness(&root);
