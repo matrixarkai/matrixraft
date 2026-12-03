@@ -1358,7 +1358,11 @@ restart. It reports the learner's application restore duration and completion
 timestamp. Compare that timestamp with the promotion timestamp only when the
 processes share a clock. With `MATRIXRAFT_BENCH_DIRECT_LEARNER=1`, set
 `MATRIXRAFT_BENCH_EARLY_SEND=1` to dispatch peer exchanges in parallel. The
-fixture releases those connections before the next voter drives Ready.
+fixture releases those connections before the next voter drives Ready. Set
+`MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP=1` with direct learner mode to keep
+connections between exchanges. Each voter still processes one request at a
+time. The controller drains and closes the connections before its final write
+and restart verification.
 
 For the baseline run, set each voter binary to its baseline server executable
 and point each voter directory at fresh storage. Set
