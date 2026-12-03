@@ -321,13 +321,22 @@ impl BenchmarkSample {
     }
 }
 
+// JSON represents an undefined floating-point ratio as null. Keep it
+// nonfinite when loading an artifact so the production validator rejects it.
+fn deserialize_ratio<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(f64::INFINITY))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BenchmarkComparison {
     pub workload: BenchmarkWorkload,
     pub baseline_raft: BenchmarkSample,
     pub rustraft: BenchmarkSample,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub p50_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub p99_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub throughput_ratio: f64,
     pub passed: bool,
     pub blockers: Vec<String>,
@@ -392,8 +401,11 @@ pub struct BenchmarkFailureSummary {
     pub correctness_blocker_count: usize,
     pub performance_blocker_count: usize,
     pub uncategorized_blocker_count: usize,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub worst_p50_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub worst_p99_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub worst_throughput_ratio: f64,
     pub blockers: Vec<String>,
 }
@@ -467,8 +479,11 @@ pub struct BenchmarkWorkloadSummary {
     pub baseline_raft_throughput_ops_per_sec: f64,
     #[serde(default)]
     pub matrixraft_throughput_ops_per_sec: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub p50_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub p99_ratio: f64,
+    #[serde(deserialize_with = "deserialize_ratio")]
     pub throughput_ratio: f64,
     pub blockers: Vec<String>,
 }

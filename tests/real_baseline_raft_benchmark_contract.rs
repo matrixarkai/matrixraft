@@ -2296,6 +2296,8 @@ fn production_benchmark_rejects_nonfinite_comparison_ratios() {
     report.environment_fingerprint =
         "os=linux;arch=x86_64;target=x86_64-unknown-linux-gnu;debug_assertions=false".to_string();
     report.comparisons[0].p99_ratio = f64::NAN;
+    let json = serde_json::to_vec(&report).unwrap();
+    let report = serde_json::from_slice(&json).expect("parse artifact with undefined ratios");
 
     let error = matrixraft_assert_production_baseline_raft_parity(&report)
         .expect_err("nonfinite comparison ratio must not satisfy production parity");
@@ -2329,6 +2331,9 @@ fn production_summary_rejects_nonfinite_workload_ratios() {
         "os=linux;arch=x86_64;target=x86_64-unknown-linux-gnu;debug_assertions=false".to_string();
     let mut summary = matrixraft_baseline_raft_benchmark_failure_summary(&report);
     summary.workloads[0].p99_ratio = f64::NAN;
+    summary.worst_p99_ratio = f64::INFINITY;
+    let json = serde_json::to_vec(&summary).unwrap();
+    let summary = serde_json::from_slice(&json).expect("parse artifact with undefined ratios");
 
     let summary_error = matrixraft_assert_production_baseline_raft_summary(&summary)
         .expect_err("nonfinite summary workload ratio must not satisfy production parity");
