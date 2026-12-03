@@ -1286,7 +1286,9 @@ Direct-write runs report latency percentiles for initial leader Ready
 processing, time from initial Ready completion to the local commit reply, and
 the rest of the client round trip. Each phase is ranked independently across
 the same samples. To inspect all phases for a single end-to-end percentile,
-use the corresponding `quorum_latency_component` row.
+use the corresponding `quorum_latency_component` row. Direct write runs also
+report the first quorum completion and percentiles for the subsequent sets.
+The overall percentiles still include the first set.
 
 Set `MATRIXRAFT_BENCH_PAYLOAD_BYTES` to choose the payload size in bytes for the
 five-voter single-key, coalesced, and grouped write runs. The default is 4096.
