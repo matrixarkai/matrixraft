@@ -641,6 +641,12 @@ impl ExternalBaselineRaftRunner {
         if let Some(blocker) = matrixraft_baseline_raft_harness_executable_blocker(&binary_path) {
             return Err(blocker);
         }
+        let binary_path = std::path::absolute(&binary_path).map_err(|error| {
+            format!(
+                "benchmark:real_baseline_raft_harness_path_unavailable:{}:{error}",
+                binary_path.display()
+            )
+        })?;
         let baseline_raft_root = baseline_raft_root.map(Into::into);
         let git_revision = baseline_raft_root
             .as_ref()
