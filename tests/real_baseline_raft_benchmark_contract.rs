@@ -3044,22 +3044,20 @@ fn native_baseline_raft_probe_reports_runnable_partial_workloads_when_kv_binarie
         capability.kvbench_binary_path,
         Some(root.join("build/example/kv/kvbench").display().to_string())
     );
+    assert_eq!(capability.supported_workloads, ["single_key_writes"]);
     assert_eq!(
-        capability.supported_workloads,
-        vec![
-            "single_key_writes".to_string(),
-            "batched_writes".to_string(),
-            "replication_batching".to_string(),
-            "read_index_reads".to_string(),
-            "lease_reads".to_string(),
+        capability.missing_required_workloads,
+        [
+            "batched_writes",
+            "replication_batching",
+            "wal_fsync",
+            "read_index_reads",
+            "lease_reads",
+            "snapshot_install_catchup",
+            "snapshot_streaming",
+            "leader_transfer_under_load",
         ]
     );
-    assert!(capability
-        .missing_required_workloads
-        .contains(&"wal_fsync".to_string()));
-    assert!(capability
-        .missing_required_workloads
-        .contains(&"snapshot_streaming".to_string()));
     assert!(!capability
         .blockers
         .contains(&"benchmark:baseline_raft_kvserver_binary_missing".to_string()));
