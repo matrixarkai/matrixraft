@@ -961,9 +961,10 @@ fn peer_transport_child() {
                     file_backed,
                 } => {
                     let snapshot = DirectGroup {
-                        entries: applied.clone(),
+                        entries: std::mem::take(&mut applied),
                     };
                     let mut payload = prost::Message::encode_to_vec(&snapshot);
+                    applied = snapshot.entries;
                     if compress {
                         let candidate = gzip_checkpoint(&payload, &["-1", "-n", "-c"]);
                         if candidate.len() < payload.len() {
