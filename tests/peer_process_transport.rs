@@ -69,6 +69,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
+#[cfg(target_os = "linux")]
+#[path = "support/lease_rocks_fixture.rs"]
+mod lease_rocks_fixture;
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     Campaign,
@@ -85,6 +89,8 @@ enum Request {
     PrepareLeaseRenewal,
     DispatchLeaseRenewal,
     ReadLease,
+    #[cfg(target_os = "linux")]
+    SeedLeaseStore,
     DirectReads(usize),
     PollReads(Vec<u64>),
     Propose(Vec<u8>),
@@ -572,6 +578,8 @@ fn peer_transport_child() {
     let mut peer_allocations = PeerAllocations::default();
     let mut outbound = BTreeMap::new();
     let mut queued_lease_grants: Option<Vec<PeerPacket>> = None;
+    #[cfg(target_os = "linux")]
+    let mut lease_store: Option<lease_rocks_fixture::RocksFixture> = None;
     let mut early: Option<EarlyReplication> = None;
     let mut unavailable = None;
     for connection in listener.incoming() {
@@ -707,8 +715,26 @@ fn peer_transport_child() {
                         .unwrap()
                         .and_then(|_| applied.last())
                         .map_or(&[][..], Vec::as_slice);
+                    #[cfg(target_os = "linux")]
+                    let mut buffer = [0; 64];
+                    #[cfg(target_os = "linux")]
+                    let value = match (&lease_store, value.is_empty()) {
+                        (Some(store), false) => store.read(&mut buffer),
+                        _ => value,
+                    };
                     send_frame(&mut stream, None, value);
                     continue;
+                }
+                #[cfg(target_os = "linux")]
+                Request::SeedLeaseStore => {
+                    assert!(lease_store.is_none());
+                    let library = std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKS_FIXTURE").unwrap();
+                    let store = lease_rocks_fixture::RocksFixture::load(Path::new(&library));
+                    store.seed(
+                        &root.join(format!("{id}.lease-db")),
+                        applied.last().unwrap(),
+                    );
+                    lease_store = Some(store);
                 }
                 Request::PollReads(tokens) => {
                     reads.extend(
@@ -2655,6 +2681,11 @@ fn three_voter_read_lease_measurements() {
         &voters,
         leader.request(Request::Propose(VALUE.to_vec())).packets,
     );
+    if std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKS_FIXTURE").is_some() {
+        for voter in &voters {
+            voter.request(Request::SeedLeaseStore);
+        }
+    }
     let wal_sizes = || {
         voters
             .iter()
