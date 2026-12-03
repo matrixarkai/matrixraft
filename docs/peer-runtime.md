@@ -1177,7 +1177,9 @@ voter processes. The default is three.
 
 Set `MATRIXRAFT_BENCH_HTTP_FRESH_READS=1` with the HTTP mode to require a
 fresh quorum for each read. The same client, application storage, and pacing
-options apply. No read lease is acquired in this mode.
+options apply. The benchmark pipelines follower exchanges, allows the next
+read to start after quorum confirmation, and reports a separate drain boundary
+for outstanding replies. No read lease is acquired in this mode.
 
 ## Measuring durable writes across local processes
 
