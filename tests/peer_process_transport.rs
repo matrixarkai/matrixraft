@@ -586,6 +586,7 @@ fn peer_transport_child() {
     let mut early: Option<EarlyReplication> = None;
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
+    let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
     for connection in listener.incoming() {
         let mut stream = connection.unwrap();
         configure_stream(&stream);
@@ -613,7 +614,11 @@ fn peer_transport_child() {
             );
             let request = if http {
                 lease_http_fixture::receive_request(&mut stream);
-                Request::ReadLease
+                if fresh_http {
+                    Request::DirectReads(1)
+                } else {
+                    Request::ReadLease
+                }
             } else if binary {
                 match frame.remove(0) {
                     BINARY_PROPOSE => Request::Propose(frame),
@@ -916,9 +921,20 @@ fn peer_transport_child() {
                         assert!(reads[..reads.len() - 1]
                             .iter()
                             .all(|token| peer.poll_read(*token).unwrap()));
-                        assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
                         read_quorum_us = Some(ready_started.unwrap().elapsed().as_micros());
-                        send_frame(&mut stream, Some(CONFIRMED_READ), &[]);
+                        if http {
+                            let value = applied.last().unwrap().as_slice();
+                            #[cfg(target_os = "linux")]
+                            let mut buffer = [0; 64];
+                            #[cfg(target_os = "linux")]
+                            let value = lease_store
+                                .as_ref()
+                                .map_or(value, |store| store.read(&mut buffer));
+                            lease_http_fixture::send_response(&mut stream, value);
+                        } else {
+                            assert_eq!(applied.last().unwrap().as_slice(), READ_BENCHMARK_VALUE);
+                            send_frame(&mut stream, Some(CONFIRMED_READ), &[]);
+                        }
                     }
                     let probe_applied =
                         transfer_probe_index.is_some_and(|index| peer.applied_index() >= index);
@@ -1014,6 +1030,9 @@ fn peer_transport_child() {
                     read_quorum_us.is_some(),
                     "read exchange did not reach quorum"
                 );
+                if http {
+                    continue;
+                }
             }
             if !inspect {
                 let after = ALLOCATIONS.get();
@@ -2691,6 +2710,8 @@ fn three_voter_read_lease_measurements() {
     const READS: usize = 512;
     let sustained = std::env::var_os("MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS").is_some();
     let http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
+    let fresh = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
+    assert!(!fresh || http);
     let directory = tempfile::tempdir().unwrap();
     let voters: Vec<_> = (1..=3)
         .map(|id| Voter::start(directory.path(), id, 3))
@@ -2721,11 +2742,15 @@ fn three_voter_read_lease_measurements() {
             leader.read_lease_value()
         }
     };
-    assert!(read().is_empty());
-    let acquisition = Instant::now();
-    let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
-    assert_eq!(read(), VALUE);
-    let acquisition_us = acquisition.elapsed().as_micros();
+    let (acquisition_us, traffic) = if fresh {
+        (0, ReplicationTraffic::default())
+    } else {
+        assert!(read().is_empty());
+        let acquisition = Instant::now();
+        let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
+        assert_eq!(read(), VALUE);
+        (acquisition.elapsed().as_micros(), traffic)
+    };
 
     let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
     if measure_allocations {
@@ -2733,7 +2758,7 @@ fn three_voter_read_lease_measurements() {
             voter.request(Request::StartProcessAllocations);
         }
     }
-    if sustained {
+    if sustained || fresh {
         for voter in &voters[1..] {
             voter.connection.borrow_mut().take();
         }
@@ -2749,7 +2774,7 @@ fn three_voter_read_lease_measurements() {
         if sustained {
             let scheduled = workload_start + Duration::from_millis(index as u64 * 2);
             std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
-            if (100..=400).contains(&index) && index % 100 == 0 {
+            if !fresh && (100..=400).contains(&index) && index % 100 == 0 {
                 assert!(leader
                     .request(Request::PrepareLeaseRenewal)
                     .packets
@@ -2773,8 +2798,10 @@ fn three_voter_read_lease_measurements() {
         assert_eq!(value, VALUE);
     }
     report_benchmark_boundary("workload", "end");
-    if sustained {
+    if sustained || fresh {
         leader.request(Request::CloseDirectPeers);
+    }
+    if sustained && !fresh {
         assert_eq!(renewals, 4);
         assert_eq!(reads_during_renewal, 100);
         println!(
@@ -2798,11 +2825,18 @@ fn three_voter_read_lease_measurements() {
         );
     }
     assert_eq!(wal_sizes(), before);
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(read().is_empty(), "an expired lease must not serve reads");
+    if !fresh {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(read().is_empty(), "an expired lease must not serve reads");
+    }
     timings.sort_unstable();
+    let mode = if fresh {
+        "fresh_quorum_reads"
+    } else {
+        "lease_reads"
+    };
     println!(
-        "lease_reads={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http}",
+        "{mode}={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http}",
         timings[(READS - 1) / 2].as_micros(),
         timings[(READS * 99).div_ceil(100) - 1].as_micros(),
         traffic.packets,
