@@ -2836,13 +2836,15 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let checkpoint_writes = expected.len();
     if checkpoint {
         let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT").is_some();
+        let checkpoint_started = Instant::now();
         let reply = voters[leader].request(Request::CreateCheckpoint {
             compress,
             file_backed,
         });
         println!(
-            "checkpoint_compression_requested={compress} random_payloads={random_payloads} stored_checkpoint_bytes={}",
+            "checkpoint_compression_requested={compress} random_payloads={random_payloads} stored_checkpoint_bytes={} checkpoint_creation_us={}",
             reply.checkpoint_bytes.unwrap(),
+            checkpoint_started.elapsed().as_micros(),
         );
     }
     if retained_tail_writes != 0 {
