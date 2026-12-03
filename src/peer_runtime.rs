@@ -819,12 +819,22 @@ fn encode_envelope_reserved(
     message: &impl ProstMessage,
     reserve: usize,
 ) -> Result<Vec<u8>, RaftError> {
+    let mut bytes = encode_envelope_prefix(version, group, message.encoded_len(), reserve)?;
+    message.encode(&mut bytes).map_err(invalid)?;
+    Ok(bytes)
+}
+
+fn encode_envelope_prefix(
+    version: u32,
+    group: u64,
+    message_len: usize,
+    reserve: usize,
+) -> Result<Vec<u8>, RaftError> {
     let header = Packet {
         version,
         group,
         message: Default::default(),
     };
-    let message_len = message.encoded_len();
     let size = header.encoded_len()
         + if message_len == 0 {
             0
@@ -837,8 +847,8 @@ fn encode_envelope_reserved(
     let mut bytes = Vec::with_capacity(size + reserve);
     header.encode(&mut bytes).map_err(invalid)?;
     if message_len != 0 {
-        // Embedded messages and byte fields share the length-delimited wire format.
-        prost::encoding::message::encode(3, message, &mut bytes);
+        prost::encoding::encode_key(3, prost::encoding::WireType::LengthDelimited, &mut bytes);
+        prost::encoding::encode_varint(message_len as u64, &mut bytes);
     }
     Ok(bytes)
 }
@@ -4417,6 +4427,21 @@ impl DurablePeer {
         }
     }
     pub fn step(&mut self, bytes: &[u8]) -> Result<(), RaftError> {
+        self.step_packet(bytes, None)
+    }
+
+    /// Process an owned transport frame. Checkpoint fragments can reuse the
+    /// frame's payload allocation while writing the received bytes to storage.
+    pub fn step_owned(&mut self, bytes: Vec<u8>) -> Result<(), RaftError> {
+        let bytes = prost::bytes::Bytes::from(bytes);
+        self.step_packet(bytes.as_ref(), Some(&bytes))
+    }
+
+    fn step_packet(
+        &mut self,
+        bytes: &[u8],
+        owned: Option<&prost::bytes::Bytes>,
+    ) -> Result<(), RaftError> {
         self.healthy()?;
         self.membership_recovered()?;
         if bytes.len() > LIMIT {
@@ -4427,8 +4452,12 @@ impl DurablePeer {
             return Err(invalid("peer packet identity or encoding mismatch"));
         }
         if matches!(version, 2 | 3 | 5 | 6) {
-            let mut validation = Vec::with_capacity(original_message.len());
-            let part = snapshot_stream::Fragment::decode(original_message).map_err(invalid)?;
+            let part = if let Some(owned) = owned {
+                snapshot_stream::Fragment::decode(owned.slice_ref(original_message))
+            } else {
+                snapshot_stream::Fragment::decode(original_message)
+            }
+            .map_err(invalid)?;
             if part.file_backed != matches!(version, 3 | 6)
                 || part.promotion_policy != (version >= 5)
             {
@@ -4442,9 +4471,7 @@ impl DurablePeer {
             if !part.ack && self.witness_node(part.from) {
                 return Err(invalid("a witness cannot send checkpoint data"));
             }
-            validation.clear();
-            part.encode(&mut validation).map_err(invalid)?;
-            if validation != original_message {
+            if !part.matches_canonical_encoding(original_message) {
                 return Err(invalid("noncanonical checkpoint fragment"));
             }
             if part.ack {
@@ -4465,11 +4492,7 @@ impl DurablePeer {
             }
             let from = part.from;
             let term = part.term;
-            // Validation is complete; reuse its buffer for duplicate-file reads.
-            if let Some(message) =
-                self.stream
-                    .receive_with_scratch(part, &self.options.voters, &mut validation)?
-            {
+            if let Some(message) = self.stream.receive(part, &self.options.voters)? {
                 self.accept_received_checkpoint(message)?;
             } else {
                 // Keep the recognized sender's term and election timer current
@@ -4890,14 +4913,14 @@ impl DurablePeer {
                     "file checkpoint requires streaming restore callback",
                 ));
             }
-            let mut bytes = Vec::new();
-            reader
-                .take(length)
-                .read_to_end(&mut bytes)
-                .map_err(storage_error)?;
-            if bytes.len() as u64 != length {
-                return Err(storage_error("checkpoint payload truncated during restore"));
-            }
+            let mut bytes = vec![0; length as usize];
+            reader.read_exact(&mut bytes).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                    storage_error("checkpoint payload truncated during restore")
+                } else {
+                    storage_error(error)
+                }
+            })?;
             restore(id, &bytes)
         })
     }
@@ -5310,7 +5333,7 @@ impl DurablePeer {
             self.command_commit_synced = self.command_commit_synced.max(commit);
         }
         self.store
-            .refresh_cache(&self.options, self.journal.length, false)
+            .refresh_ready_cache(&self.options, self.journal.length)
     }
 
     async fn sync_ready_wal(&mut self, barrier: Option<ReadyBarrier<'_>>) -> Result<(), RaftError> {

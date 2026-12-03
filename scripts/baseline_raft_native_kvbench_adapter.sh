@@ -147,7 +147,11 @@ if [[ "$workload" == "batched_writes" || "$workload" == "replication_batching" ]
 fi
 
 case "$workload" in
-  single_key_writes|read_index_reads|lease_reads)
+  single_key_writes)
+    ;;
+  read_index_reads|lease_reads)
+    unsupported_workload_sample "native Get waits for a leader-local applied index and does not select this read guarantee"
+    exit 0
     ;;
   batched_writes|replication_batching)
     unsupported_workload_sample "single-key RPC with one in-flight request cannot measure batching"
@@ -285,13 +289,6 @@ if ! kill -0 $server_pids >/dev/null 2>&1; then
   exit 0
 fi
 
-read_write_ratio=0
-case "$workload" in
-  read_index_reads|lease_reads)
-    read_write_ratio=1
-    ;;
-esac
-
 scan_wal_segments() {
   if [[ -n "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" ]]; then
     "$BASELINE_RAFT_NATIVE_WAL_SCANNER" "$1" "$work_dir" "$node_count"
@@ -335,7 +332,7 @@ bench_status=0
   -data_begin=0 \
   -data_end=100000000 \
   -operation="$operation_count" \
-  -read_write_ratio="$read_write_ratio" \
+  -read_write_ratio=0 \
   -record_length="$payload_size_bytes" \
   -report_intervals="${BASELINE_RAFT_NATIVE_REPORT_INTERVAL_SECONDS:-1}" \
   >"$bench_log" 2>&1 || bench_status=$?
@@ -361,7 +358,7 @@ pattern = re.compile(
     r"(?:\s*P50\(us\):\s*(\d+),)?"
     r"\s*P95\(us\):\s*\d+,\s*P99\(us\):\s*(\d+)"
 )
-method = "READ" if workload in {"read_index_reads", "lease_reads"} else "WRITE"
+method = "WRITE"
 matches = [entry for entry in pattern.findall(text) if entry[0] == method]
 completed = sum(int(entry[2]) for entry in matches)
 elapsed = sum(float(entry[1]) for entry in matches)

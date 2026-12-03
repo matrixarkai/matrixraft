@@ -1228,6 +1228,17 @@ For `five_voter_coalesced_write_measurements`, set
 `MATRIXRAFT_BENCH_WRITE_SETS` to choose between 1 and 256 sets of 16 independent
 writes. The default is 32 sets. The benchmark compares the complete applied
 history on each voter before and after restarting every voter.
+Direct write runs establish voter connections with a heartbeat before measuring
+write latency and process allocations.
+The write workload reports completed proposals per second across the entire
+submission loop, including each exchange's remaining replication after quorum
+confirmation. This rate excludes voter startup, connection warmup, and recovery
+verification.
+With parallel dispatch enabled, set `MATRIXRAFT_BENCH_OVERLAP_WRITE_REPLIES=1`
+to carry a bounded number of pending voter replies between write sets. The
+mode uses one inflight append per voter to match the benchmark's request/reply
+workers. The submission rate ends before the final drain. Replication and allocation totals
+include the drain, and the benchmark still verifies every voter after restart.
 
 Run `five_voter_read_index_measurements` to measure 2,048 quorum reads with
 direct voter traffic. Set `MATRIXRAFT_BENCH_READ_SET_WIDTH` to `1` or `16` and

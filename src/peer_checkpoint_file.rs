@@ -85,6 +85,15 @@ impl Blob {
         if reader.read(&mut extra).map_err(storage_error)? != 0 {
             return Err(invalid("checkpoint exceeds declared length"));
         }
+        Self::publish_staged(directory, temporary, length, checksum)
+    }
+
+    pub(super) fn publish_staged(
+        directory: &Path,
+        temporary: tempfile::NamedTempFile,
+        length: u64,
+        checksum: u64,
+    ) -> Result<Arc<Self>, RaftError> {
         temporary.as_file().sync_all().map_err(storage_error)?;
         let (_, path) = temporary.keep().map_err(storage_error)?;
         let manifest = Manifest {

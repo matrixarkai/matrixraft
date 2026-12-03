@@ -151,6 +151,39 @@ impl Fragment {
         self.data = data.into();
     }
 
+    pub(super) fn matches_canonical_encoding(&self, bytes: &[u8]) -> bool {
+        let mut metadata = self.clone();
+        metadata.data = Default::default();
+        let metadata_len = metadata.encoded_len();
+        let suffix_len = 2
+            * (usize::from(self.ack)
+                + usize::from(self.file_backed)
+                + usize::from(self.promotion_policy));
+        let prefix_len = metadata_len - suffix_len;
+        let mut encoded = [0; 128];
+        metadata.encode(&mut encoded.as_mut_slice()).unwrap();
+
+        let mut input = bytes;
+        let Some(rest) = input.strip_prefix(&encoded[..prefix_len]) else {
+            return false;
+        };
+        input = rest;
+        if !self.data.is_empty() {
+            let Some(rest) = input.strip_prefix(&[0x42]) else {
+                return false;
+            };
+            input = rest;
+            if take_canonical_varint(&mut input) != Some(self.data.len() as u64) {
+                return false;
+            }
+            let Some(rest) = input.strip_prefix(self.data.as_ref()) else {
+                return false;
+            };
+            input = rest;
+        }
+        input == &encoded[prefix_len..metadata_len]
+    }
+
     pub(super) fn validate(&self, options: &PeerOptions, term: u64) -> Result<(), RaftError> {
         if self.to != options.node_id
             || self.from == self.to
@@ -241,24 +274,63 @@ impl Source {
             Self::Memory(bytes) => Ok(bytes.slice(offset..offset + size)),
             Self::File { prefix, reader, .. } => {
                 let mut output = vec![0; size];
-                let head = if offset < prefix.len() {
-                    (prefix.len() - offset).min(size)
-                } else {
-                    0
-                };
-                if head > 0 {
-                    output[..head].copy_from_slice(&prefix[offset..offset + head]);
-                }
-                if head < size {
-                    let mut file = reader;
-                    file.seek(SeekFrom::Start((offset + head - prefix.len()) as u64))
-                        .map_err(storage_error)?;
-                    file.read_exact(&mut output[head..])
-                        .map_err(storage_error)?;
-                }
+                Self::read_file_fragment(prefix, reader, offset, &mut output)?;
                 Ok(output.into())
             }
         }
+    }
+    fn read_file_fragment(
+        prefix: &[u8],
+        mut file: &File,
+        offset: usize,
+        output: &mut [u8],
+    ) -> Result<(), RaftError> {
+        let head = prefix.len().saturating_sub(offset).min(output.len());
+        if head > 0 {
+            output[..head].copy_from_slice(&prefix[offset..offset + head]);
+        }
+        if head < output.len() {
+            file.seek(SeekFrom::Start((offset + head - prefix.len()) as u64))
+                .map_err(storage_error)?;
+            file.read_exact(&mut output[head..])
+                .map_err(storage_error)?;
+        }
+        Ok(())
+    }
+
+    fn encode_file_fragment(
+        &self,
+        part: &Fragment,
+        group: u64,
+        offset: usize,
+        size: usize,
+        reserve: usize,
+    ) -> Result<Vec<u8>, RaftError> {
+        let Self::File { prefix, reader, .. } = self else {
+            unreachable!("expected file checkpoint source");
+        };
+        let version = if part.promotion_policy { 6 } else { 3 };
+        let data_header_len = 1 + prost::encoding::encoded_len_varint(size as u64);
+        let mut bytes = encode_envelope_prefix(
+            version,
+            group,
+            part.encoded_len() + data_header_len + size,
+            reserve,
+        )?;
+        let mut metadata = part.clone();
+        metadata.file_backed = false;
+        metadata.promotion_policy = false;
+        metadata.encode(&mut bytes).map_err(invalid)?;
+        prost::encoding::encode_key(8, prost::encoding::WireType::LengthDelimited, &mut bytes);
+        prost::encoding::encode_varint(size as u64, &mut bytes);
+        let start = bytes.len();
+        bytes.resize(start + size, 0);
+        Self::read_file_fragment(prefix, reader, offset, &mut bytes[start..])?;
+        prost::encoding::bool::encode(10, &true, &mut bytes);
+        if part.promotion_policy {
+            prost::encoding::bool::encode(11, &true, &mut bytes);
+        }
+        Ok(bytes)
     }
 }
 struct Sending {
@@ -274,13 +346,18 @@ struct Sending {
 struct Receiving {
     identity: Fragment,
     file: File,
+    staged: Option<(tempfile::TempPath, Vec<u8>)>,
     length: u64,
     idle: u8,
 }
 impl Receiving {
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.length))?;
-        self.file.write_all(bytes)?;
+        let prefix_len = self.staged.as_ref().map_or(0, |(_, prefix)| prefix.len());
+        let skip = (prefix_len as u64).saturating_sub(self.length) as usize;
+        self.file.seek(SeekFrom::Start(
+            self.length.saturating_sub(prefix_len as u64),
+        ))?;
+        self.file.write_all(&bytes[skip..])?;
         self.length += bytes.len() as u64;
         Ok(())
     }
@@ -290,7 +367,18 @@ impl Receiving {
         bytes: &[u8],
         scratch: &mut Vec<u8>,
     ) -> std::io::Result<bool> {
-        self.file.seek(SeekFrom::Start(offset))?;
+        let prefix = self
+            .staged
+            .as_ref()
+            .map_or(&[][..], |(_, bytes)| bytes.as_slice());
+        let prefix_len = prefix.len() as u64;
+        let head = prefix_len.saturating_sub(offset).min(bytes.len() as u64) as usize;
+        if head != 0 && bytes[..head] != prefix[offset as usize..offset as usize + head] {
+            return Ok(false);
+        }
+        self.file
+            .seek(SeekFrom::Start(offset.saturating_sub(prefix_len)))?;
+        let bytes = &bytes[head..];
         scratch.resize(bytes.len(), 0);
         self.file.read_exact(scratch)?;
         Ok(scratch.as_slice() == bytes)
@@ -299,6 +387,24 @@ impl Receiving {
         mut self,
         directory: &Path,
     ) -> Result<(Message, Arc<checkpoint_file::Blob>), RaftError> {
+        if let Some((path, prefix)) = self.staged.take() {
+            let length = self.length - prefix.len() as u64;
+            if self.length != self.identity.total
+                || self.file.metadata().map_err(storage_error)?.len() != length
+            {
+                return Err(storage_error("file transfer length mismatch"));
+            }
+            let message = Self::decode_file_metadata(&prefix[..12], &prefix[12..])?;
+            self.file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
+            let checksum = checkpoint_file::scan(&mut self.file, length, None)?;
+            if checksum != self.identity.checksum {
+                return Err(invalid("file checkpoint payload checksum mismatch"));
+            }
+            let temporary = tempfile::NamedTempFile::from_parts(self.file, path);
+            let payload =
+                checkpoint_file::Blob::publish_staged(directory, temporary, length, checksum)?;
+            return Ok((message, payload));
+        }
         if self.length != self.identity.total
             || self.file.metadata().map_err(storage_error)?.len() != self.length
         {
@@ -313,13 +419,7 @@ impl Receiving {
         }
         let mut bytes = vec![0; len];
         self.file.read_exact(&mut bytes).map_err(storage_error)?;
-        if digest(&bytes) != u64::from_be_bytes(header[4..].try_into().unwrap()) {
-            return Err(invalid("file checkpoint envelope checksum mismatch"));
-        }
-        let message = Message::decode(bytes.as_slice()).map_err(invalid)?;
-        if message.encode_to_vec() != bytes || !message.get_snapshot().data.is_empty() {
-            return Err(invalid("invalid file checkpoint metadata encoding"));
-        }
+        let message = Self::decode_file_metadata(&header, &bytes)?;
         let payload = checkpoint_file::Blob::capture(
             directory,
             &mut self.file,
@@ -329,6 +429,16 @@ impl Receiving {
             return Err(invalid("file checkpoint payload checksum mismatch"));
         }
         Ok((message, payload))
+    }
+    fn decode_file_metadata(header: &[u8], bytes: &[u8]) -> Result<Message, RaftError> {
+        if digest(bytes) != u64::from_be_bytes(header[4..].try_into().unwrap()) {
+            return Err(invalid("file checkpoint envelope checksum mismatch"));
+        }
+        let message = Message::decode(bytes).map_err(invalid)?;
+        if message.encode_to_vec() != bytes || !message.get_snapshot().data.is_empty() {
+            return Err(invalid("invalid file checkpoint metadata encoding"));
+        }
+        Ok(message)
     }
     fn finish(mut self) -> Result<Vec<u8>, RaftError> {
         if self.length != self.identity.total
@@ -724,11 +834,14 @@ impl Stream {
         }
         false
     }
-    #[cfg(test)]
-    fn receive(&mut self, part: Fragment, voters: &[u64]) -> Result<Option<Message>, RaftError> {
+    pub(super) fn receive(
+        &mut self,
+        part: Fragment,
+        voters: &[u64],
+    ) -> Result<Option<Message>, RaftError> {
         self.receive_with_scratch(part, voters, &mut Vec::new())
     }
-    pub(super) fn receive_with_scratch(
+    fn receive_with_scratch(
         &mut self,
         part: Fragment,
         voters: &[u64],
@@ -780,10 +893,33 @@ impl Stream {
             // commit. Its lifetime ends on completion, expiry, error or drop.
             self.ack = None;
             self.receiving = None;
-            let file = tempfile::tempfile_in(&self.spool_directory).map_err(storage_error)?;
+            let prefix = if part.file_backed && part.data.len() >= 12 {
+                let length = u32::from_be_bytes(part.data[..4].try_into().unwrap()) as usize;
+                (1..=4096)
+                    .contains(&length)
+                    .then(|| part.data.get(..12 + length))
+                    .flatten()
+            } else {
+                None
+            };
+            let (file, staged) = if let Some(prefix) = prefix {
+                std::fs::create_dir_all(&self.payload_directory).map_err(storage_error)?;
+                let temporary = tempfile::Builder::new()
+                    .prefix("blob-")
+                    .tempfile_in(&self.payload_directory)
+                    .map_err(storage_error)?;
+                let (file, path) = temporary.into_parts();
+                (file, Some((path, prefix.to_vec())))
+            } else {
+                (
+                    tempfile::tempfile_in(&self.spool_directory).map_err(storage_error)?,
+                    None,
+                )
+            };
             self.receiving = Some(Receiving {
                 identity: part.identity(),
                 file,
+                staged,
                 length: 0,
                 idle: 0,
             });
@@ -901,6 +1037,7 @@ impl Stream {
         Ok(Some(message))
     }
     pub(super) fn packets(&mut self, group: u64) -> Result<Vec<PeerPacket>, RaftError> {
+        let mut file_packet = None;
         let mut parts = Vec::new();
         if let Some(ack) = self.ack.take() {
             parts.push(ack);
@@ -916,13 +1053,31 @@ impl Stream {
             if sending.ready {
                 let end = (sending.offset + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
                 if !data_sent && Self::reserve(&self.send_quota, end - sending.offset)? {
-                    parts.push(Fragment {
+                    let part = Fragment {
                         offset: sending.offset as u64,
-                        data: sending
-                            .bytes
-                            .fragment(sending.offset, end - sending.offset)?,
                         ..sending.identity.clone()
-                    });
+                    };
+                    let size = end - sending.offset;
+                    if part.file_backed {
+                        file_packet = Some((
+                            parts.len(),
+                            PeerPacket {
+                                to,
+                                bytes: sending.bytes.encode_file_fragment(
+                                    &part,
+                                    group,
+                                    sending.offset,
+                                    size,
+                                    self.packet_reserve,
+                                )?,
+                            },
+                        ));
+                    } else {
+                        parts.push(Fragment {
+                            data: sending.bytes.fragment(sending.offset, size)?,
+                            ..part
+                        });
+                    }
                     sending.ready = false;
                     sending.locally_deferred = false;
                     sending.probe_ready = false;
@@ -941,7 +1096,7 @@ impl Stream {
                 }
             }
         }
-        parts
+        let mut packets = parts
             .into_iter()
             .map(|part| {
                 Ok(PeerPacket {
@@ -959,7 +1114,11 @@ impl Stream {
                     )?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, RaftError>>()?;
+        if let Some((index, packet)) = file_packet {
+            packets.insert(index, packet);
+        }
+        Ok(packets)
     }
 }
 
@@ -1493,6 +1652,11 @@ mod tests {
                     expected_ack.ack = true;
                     assert_eq!(part.acknowledgment(part.total), expected_ack);
                     for payload in [part, expected_ack] {
+                        let encoded = payload.encode_to_vec();
+                        assert!(payload.matches_canonical_encoding(&encoded));
+                        let mut noncanonical = encoded;
+                        noncanonical.extend_from_slice(&[0x48, 0]);
+                        assert!(!payload.matches_canonical_encoding(&noncanonical));
                         let version = if file_backed { 3 } else { 2 };
                         let expected = Packet {
                             version,
@@ -2307,10 +2471,31 @@ mod file_tests {
             prefix.len(),
         ] {
             let size = SNAPSHOT_FRAGMENT_BYTES.min(expected.len() - offset);
-            assert_eq!(
-                source.fragment(offset, size).unwrap(),
-                expected[offset..offset + size]
-            );
+            let data = source.fragment(offset, size).unwrap();
+            assert_eq!(data, expected[offset..offset + size]);
+            for promotion_policy in [false, true] {
+                let part = Fragment {
+                    offset: offset as u64,
+                    promotion_policy,
+                    ..sender.sending[&2].identity.clone()
+                };
+                let direct = source
+                    .encode_file_fragment(&part, 17, offset, size, 32)
+                    .unwrap();
+                let version = if promotion_policy { 6 } else { 3 };
+                let encoded = encode_envelope_reserved(
+                    version,
+                    17,
+                    &Fragment {
+                        data: data.clone(),
+                        ..part
+                    },
+                    32,
+                )
+                .unwrap();
+                assert_eq!(direct, encoded);
+                assert!(direct.capacity() >= direct.len() + 32);
+            }
         }
         std::fs::rename(&moved, &original).unwrap();
         sender.completed_send(2);
@@ -2358,7 +2543,16 @@ mod file_tests {
             if part.offset > 0 {
                 part.corrupt_byte(0);
             }
+            let offset = part.offset;
             let mut result = receiver.receive(part, &[1, 2, 3]);
+            if offset == 0 {
+                let receiving = receiver.receiving.as_ref().unwrap();
+                let (_, prefix) = receiving.staged.as_ref().unwrap();
+                assert_eq!(
+                    receiving.file.metadata().unwrap().len(),
+                    receiving.length - prefix.len() as u64
+                );
+            }
             if receiver.finishing.is_some() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while receiver.finishing.is_some() {
