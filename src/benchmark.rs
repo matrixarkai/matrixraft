@@ -566,6 +566,7 @@ impl BenchmarkRunner for SameMachineModelRunner {
 pub struct RuntimeBenchmarkRunner {
     build_profile: String,
     git_revision: Option<String>,
+    tcp_snapshot_streaming: bool,
 }
 
 impl RuntimeBenchmarkRunner {
@@ -576,7 +577,14 @@ impl RuntimeBenchmarkRunner {
                 .or(option_env!("GIT_HASH"))
                 .map(str::to_string)
                 .or_else(|| git_revision_for(Path::new(env!("CARGO_MANIFEST_DIR"))).ok()),
+            tcp_snapshot_streaming: false,
         }
+    }
+
+    /// Send streaming benchmark requests through a warmed loopback TCP connection.
+    pub fn with_tcp_snapshot_streaming(mut self) -> Self {
+        self.tcp_snapshot_streaming = true;
+        self
     }
 }
 
@@ -3974,6 +3982,9 @@ fn run_rustraft_runtime_workload(
                 )
                 .is_ok()
         }
+        BenchmarkWorkload::SnapshotStreaming if runner.tcp_snapshot_streaming => {
+            run_tcp_snapshot_streaming(options, &mut latencies).is_ok()
+        }
         BenchmarkWorkload::SnapshotInstallCatchup | BenchmarkWorkload::SnapshotStreaming => {
             let ids = benchmark_group_ids(options);
             let mut clusters: Vec<RaftCluster> = ids
@@ -4002,43 +4013,28 @@ fn run_rustraft_runtime_workload(
                             members: Vec::new(),
                             payload_bytes: payload.len() as u64,
                         };
-                        let target = voters.iter().copied()
+                        let target = voters
+                            .iter()
+                            .copied()
                             .find(|&voter| voter != leader)
                             .ok_or(RaftError::NoLeader)?;
                         let expected_applied = if workload == BenchmarkWorkload::SnapshotStreaming {
-                            let chunk_size = payload.len().div_ceil(2).clamp(1, 64 * 1024);
-                            for (chunk, bytes) in payload.chunks(chunk_size).enumerate() {
-                                let offset = chunk * chunk_size;
-                                let next = offset + bytes.len();
-                                let done = next == payload.len();
-                                let response = cluster.install_snapshot_chunk_to(
-                                    target,
-                                    crate::InstallSnapshotRequest {
-                                        group_id,
-                                        term,
-                                        leader_id: leader,
-                                        chunk: crate::SnapshotChunk {
-                                            meta: meta.clone(),
-                                            offset: offset as u64,
-                                            data: bytes.to_vec(),
-                                            done,
-                                        },
-                                    },
-                                )?;
-                                if !response.accepted
-                                    || response.next_offset != next as u64
-                                    || response.committed_index != if done { index } else { 0 }
-                                {
-                                    return Err(RaftError::InvalidRequest(
-                                        "snapshot chunk did not reach the expected offset and commit index".into(),
-                                    ));
-                                }
-                            }
+                            install_benchmark_snapshot(
+                                group_id,
+                                leader,
+                                &meta,
+                                &payload,
+                                |request| cluster.install_snapshot_chunk_to(target, request),
+                            )?;
                             index
                         } else {
                             cluster.install_snapshot_with_tail_to(
                                 target,
-                                crate::RaftSnapshot { group_id, meta, payload: payload.clone() },
+                                crate::RaftSnapshot {
+                                    group_id,
+                                    meta,
+                                    payload: payload.clone(),
+                                },
                                 ApplySnapshotFence {
                                     applied_index: index,
                                     commit_index: index,
@@ -4046,7 +4042,10 @@ fn run_rustraft_runtime_workload(
                                     first_retained_log_index: index + 1,
                                 },
                                 vec![LogEntry {
-                                    log_id: LogId { term, index: index + 1 },
+                                    log_id: LogId {
+                                        term,
+                                        index: index + 1,
+                                    },
                                     payload: payload.clone(),
                                     is_command: true,
                                 }],
@@ -4057,7 +4056,8 @@ fn run_rustraft_runtime_workload(
                             || cluster.safety_applied_index(target)? != expected_applied
                         {
                             return Err(RaftError::InvalidRequest(
-                                "snapshot workload did not install and apply the expected state".into(),
+                                "snapshot workload did not install and apply the expected state"
+                                    .into(),
                             ));
                         }
                         Ok(())
@@ -4174,6 +4174,100 @@ fn writes_per_iteration(workload: BenchmarkWorkload, options: &BenchmarkOptions)
         }
         _ => 1,
     }
+}
+
+fn install_benchmark_snapshot(
+    group_id: crate::GroupId,
+    leader: crate::NodeId,
+    meta: &SnapshotMetadata,
+    payload: &[u8],
+    mut install: impl FnMut(
+        crate::InstallSnapshotRequest,
+    ) -> Result<crate::InstallSnapshotResponse, RaftError>,
+) -> Result<(), RaftError> {
+    let chunk_size = payload.len().div_ceil(2).clamp(1, 64 * 1024);
+    for (chunk, bytes) in payload.chunks(chunk_size).enumerate() {
+        let offset = chunk * chunk_size;
+        let next = offset + bytes.len();
+        let done = next == payload.len();
+        let response = install(crate::InstallSnapshotRequest {
+            group_id,
+            term: meta.last_log_id.term,
+            leader_id: leader,
+            chunk: crate::SnapshotChunk {
+                meta: meta.clone(),
+                offset: offset as u64,
+                data: bytes.to_vec(),
+                done,
+            },
+        })?;
+        if !response.accepted
+            || response.next_offset != next as u64
+            || response.committed_index != if done { meta.last_log_id.index } else { 0 }
+        {
+            return Err(RaftError::InvalidRequest(
+                "snapshot chunk did not reach the expected offset and commit index".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_tcp_snapshot_streaming(
+    options: &BenchmarkOptions,
+    latencies: &mut Vec<u64>,
+) -> Result<(), RaftError> {
+    use crate::{ClusterRaftTransport, TcpRaftTransport, TcpRaftTransportServer, Transport};
+    use std::sync::{Arc, Mutex};
+
+    let payload = benchmark_payload(options);
+    let voters = benchmark_voters(options.node_count);
+    let mut streams = Vec::new();
+    for group in benchmark_group_ids(options) {
+        let mut cluster = benchmark_cluster(group, options.node_count);
+        cluster.start()?;
+        let leader = cluster.leader_id().ok_or(RaftError::NoLeader)?;
+        let term = cluster.status(leader)?.term;
+        let target = voters
+            .iter()
+            .copied()
+            .find(|&voter| voter != leader)
+            .ok_or(RaftError::NoLeader)?;
+        let cluster = Arc::new(Mutex::new(cluster));
+        let handler = Arc::new(ClusterRaftTransport::new(Arc::clone(&cluster)));
+        let server = TcpRaftTransportServer::start("127.0.0.1:0", handler)?;
+        let transport = TcpRaftTransport::new([(target, server.addr().to_string())].into());
+        let voters = voters.clone();
+        let payload = payload.clone();
+        let transfer = move |index| {
+            let meta = SnapshotMetadata {
+                snapshot_id: format!("bench-snap-{index}"),
+                last_log_id: LogId { term, index },
+                membership: voters.clone(),
+                members: Vec::new(),
+                payload_bytes: payload.len() as u64,
+            };
+            install_benchmark_snapshot(group, leader, &meta, &payload, |request| {
+                transport.install_snapshot(target, request)
+            })?;
+            let cluster = cluster
+                .lock()
+                .map_err(|_| RaftError::Transport("snapshot benchmark lock poisoned".into()))?;
+            if cluster.status(target)?.last_snapshot_index != index
+                || cluster.safety_applied_index(target)? != index
+            {
+                return Err(RaftError::InvalidRequest(
+                    "TCP snapshot workload did not install and apply the expected state".into(),
+                ));
+            }
+            Ok(())
+        };
+        transfer(1)?;
+        streams.push((server, transfer));
+    }
+    run_timed(options.iterations_per_workload, latencies, |iteration| {
+        streams[iteration % streams.len()].1(iteration as u64 + 2)
+    })
 }
 
 fn benchmark_payload(options: &BenchmarkOptions) -> Vec<u8> {
