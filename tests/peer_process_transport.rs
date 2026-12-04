@@ -1867,6 +1867,10 @@ mod shared_processes {
         ready_nanos: u64,
     }
 
+    fn durable_quorum_writes() -> bool {
+        std::env::var_os("MATRIXRAFT_BENCH_REPLAYABLE_QUORUM_WRITES").is_none()
+    }
+
     #[test]
     #[ignore = "subprocess entry point for shared WAL TCP test"]
     fn child() {
@@ -1941,7 +1945,7 @@ mod shared_processes {
                         {
                             peer.propose_with_options(
                                 PeerProposalOptions {
-                                    durable_command: true,
+                                    durable_command: durable_quorum_writes(),
                                     ..Default::default()
                                 },
                                 payload,
@@ -2159,6 +2163,8 @@ mod shared_processes {
         let mut latencies = Vec::new();
         let mut proposal_latencies = Vec::new();
         let mut traffic = ReplicationTraffic::default();
+        let durable_commands = durable_quorum_writes();
+        let barriers_per_append = 1 + u64::from(durable_commands);
         let mut leader_barrier_budget = 0;
         let mut paired_rounds = 0;
         report_benchmark_boundary("workload", "start");
@@ -2183,7 +2189,7 @@ mod shared_processes {
                 leader_barrier_budget + append_barriers,
             );
             let exchange = pump(&mut voters, proposed.packets, None);
-            leader_barrier_budget += 2 * append_barriers;
+            leader_barrier_budget += barriers_per_append * append_barriers;
             latencies.push(started.elapsed());
             traffic.packets += exchange.packets;
             traffic.encoded_bytes += exchange.encoded_bytes;
@@ -2218,7 +2224,7 @@ mod shared_processes {
             "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
