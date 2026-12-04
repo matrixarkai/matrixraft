@@ -2179,6 +2179,39 @@ fn deliver_excluding(
     panic!("packet exchange did not settle");
 }
 
+fn deliver_parallel_excluding(
+    voters: &mut [Voter],
+    mut packets: Vec<(u64, Vec<u8>)>,
+    unavailable: u64,
+) {
+    let mut delivered = 0;
+    while !packets.is_empty() {
+        let mut incoming = (0..voters.len()).map(|_| Vec::new()).collect::<Vec<_>>();
+        for (to, bytes) in std::mem::take(&mut packets) {
+            delivered += 1;
+            assert!(
+                delivered <= 10_000,
+                "parallel packet exchange did not settle"
+            );
+            if to != unavailable {
+                incoming[to as usize - 1].push(bytes);
+            }
+        }
+        std::thread::scope(|scope| {
+            let sends: Vec<_> = voters
+                .iter_mut()
+                .zip(incoming)
+                .filter(|(_, packets)| !packets.is_empty())
+                .map(|(voter, incoming)| {
+                    scope.spawn(move || voter.request(Request::StepBatch(incoming)))
+                })
+                .collect();
+            for send in sends {
+                packets.extend(send.join().unwrap().packets);
+            }
+        });
+    }
+}
 fn deliver_batched(voters: &[Voter], mut packets: Vec<(u64, Vec<u8>)>) -> ReplicationTraffic {
     let mut traffic = ReplicationTraffic::default();
     while !packets.is_empty() {
@@ -3665,13 +3698,14 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
     assert!(!persistent || direct);
     report_benchmark_boundary("learner", "start");
     let add_started = Instant::now();
-    deliver_excluding(
-        &voters,
-        voters[0]
-            .request(Request::AddAutomaticLearner(learner_id))
-            .packets,
-        Some(learner_id),
-    );
+    let membership_packets = voters[0]
+        .request(Request::AddAutomaticLearner(learner_id))
+        .packets;
+    if std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some() {
+        deliver_parallel_excluding(&mut voters, membership_packets, learner_id);
+    } else {
+        deliver_excluding(&voters, membership_packets, Some(learner_id));
+    }
     let membership = inspect_metadata(&voters[0]).membership.unwrap();
     assert_eq!(membership.voters, final_voters[..learner_index]);
     assert_eq!(membership.learners, [learner_id]);
