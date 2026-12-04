@@ -710,14 +710,16 @@ fn peer_transport_child() {
     let mut early: Option<EarlyReplication> = None;
     let mut drop_fragment = if learner_bootstrap && id == 1 {
         match std::env::var("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE").as_deref() {
-            Ok("reported") => Some(true),
-            Ok("silent") => Some(false),
+            Ok("reported") => Some((true, false)),
+            Ok("silent") => Some((false, false)),
+            Ok("reported-after-prefix") => Some((true, true)),
             Err(std::env::VarError::NotPresent) => None,
-            _ => panic!("learner fragment failure mode must be reported or silent"),
+            _ => panic!("unknown learner fragment failure mode"),
         }
     } else {
         None
     };
+    let mut delivered_learner_fragment = false;
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
@@ -1069,7 +1071,9 @@ fn peer_transport_child() {
                 let mut acknowledged = !(write || has_handoff_probe);
                 let mut probe_ready_pending = false;
                 loop {
-                    if let Some(report) = drop_fragment {
+                    if let Some((report, after_prefix)) =
+                        drop_fragment.filter(|&(_, after_prefix)| !after_prefix || delivered_learner_fragment)
+                    {
                         if let Some(index) = queue.iter().position(|(target, bytes)| {
                             *target == count && bytes.starts_with(&[8, 6]) && bytes.len() > 1 << 20
                         }) {
@@ -1086,7 +1090,7 @@ fn peer_transport_child() {
                             drop(stream);
                             std::fs::write(
                                 root.join("failed-learner-fragment"),
-                                PREFIX_BYTES.to_string(),
+                                format!("learner_interrupted_fragment_prefix_bytes={PREFIX_BYTES} learner_interrupted_after_prefix={after_prefix}"),
                             )
                             .unwrap();
                             if report {
@@ -1218,6 +1222,13 @@ fn peer_transport_child() {
                             .entry(to)
                             .or_insert_with(|| connect(&voter_address(root, to)));
                         let reply = exchange_binary(stream, BINARY_STEP, &bytes);
+                        if drop_fragment.is_some_and(|(_, after_prefix)| after_prefix)
+                            && to == count
+                            && bytes.starts_with(&[8, 6])
+                            && bytes.len() > 1 << 20
+                        {
+                            delivered_learner_fragment = true;
+                        }
                         // Consume this follower's response before waiting for
                         // another follower so a quorum can acknowledge early.
                         for packet in reply.packets.into_iter().rev() {
@@ -3613,9 +3624,16 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
         false
     });
     assert!(promoted, "the recovered learner must become a voter");
-    if std::env::var_os("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE").is_some() {
-        let prefix = std::fs::read_to_string(root.path().join("failed-learner-fragment")).unwrap();
-        println!("learner_interrupted_fragment_prefix_bytes={prefix}");
+    if let Ok(failure) = std::env::var("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE") {
+        let interruption =
+            std::fs::read_to_string(root.path().join("failed-learner-fragment")).unwrap();
+        println!("{interruption}");
+        if failure == "reported-after-prefix" {
+            assert!(
+                catchup.encoded_bytes < checkpoint_bytes + (1 << 20),
+                "catch-up resent a complete checkpoint fragment"
+            );
+        }
     }
     let finished = Instant::now();
     let promotion_us = finished.duration_since(started).as_micros();
