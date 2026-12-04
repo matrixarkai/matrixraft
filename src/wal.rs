@@ -638,12 +638,18 @@ pub fn matrixraft_fold_wal_latest_record(stored: &[WalRecord]) -> Option<WalReco
 /// would choose: among records that pass hard-state and fence validation, the
 /// one with the highest committed index, and the last of those on a tie.
 pub fn matrixraft_recover_from_wal_records(stored: &[WalRecord]) -> (usize, Option<WalRecord>) {
+    recover_from_wal_record_iter(stored.iter())
+}
+
+pub(crate) fn recover_from_wal_record_iter<'a>(
+    stored: impl Iterator<Item = &'a WalRecord> + Clone,
+) -> (usize, Option<WalRecord>) {
     // One pass for the surviving prefix and each record's committed index. The
     // validity checks look at the folded entries, so they cannot be decided
     // here -- candidates are ranked now and verified by replay below.
     let mut surviving = 0usize;
     let mut candidates: Vec<(u64, usize)> = Vec::new();
-    for (position, record) in stored.iter().enumerate() {
+    for (position, record) in stored.clone().enumerate() {
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
@@ -662,10 +668,15 @@ pub fn matrixraft_recover_from_wal_records(stored: &[WalRecord]) -> (usize, Opti
 
     for (_, position) in candidates {
         let mut folded: Vec<LogEntry> = Vec::new();
-        for record in stored.iter().take(position + 1) {
+        let mut records = stored.clone();
+        for record in records.by_ref().take(position) {
             fold_wal_entries_step(&mut folded, record);
         }
-        let whole = whole_from_folded(&stored[position], &folded);
+        let Some(record) = records.next() else {
+            continue;
+        };
+        fold_wal_entries_step(&mut folded, record);
+        let whole = whole_from_folded(record, &folded);
         if matrixraft_validate_hard_state_persistence(&whole).is_ok()
             && matrixraft_validate_apply_snapshot_fence(&whole).is_ok()
         {

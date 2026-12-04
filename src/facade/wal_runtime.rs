@@ -494,26 +494,16 @@ impl PersistentRaftWal {
         // exactly as the first one left it.
         let directory_lock = lock_wal_directory(&options.dir)?;
         let (mut segments, truncated_corrupt_tail) = read_wal_segments_from_dir(&options.dir)?;
-        // Read off here, before the empty-segment push and before sealing drops
-        // any records out of memory: this is what the directory held. `recover`
-        // takes its `original_len` from `record_count`, which releasing does not
-        // touch, so the two agree.
-        let (original_len, stored) = if want_report {
-            (
-                segments
-                    .iter()
-                    .map(|segment| segment.record_count)
-                    .sum::<u64>() as usize,
-                segments
-                    .iter()
-                    .flat_map(|segment| segment.records.iter().cloned())
-                    .collect::<Vec<_>>(),
-            )
-        } else {
-            // Not paid by a caller that did not ask: `open` on a large WAL would
-            // otherwise clone every record to build a report nobody reads.
-            (0, Vec::new())
-        };
+        let recovery = want_report.then(|| {
+            let original_len = segments
+                .iter()
+                .map(|segment| segment.record_count)
+                .sum::<u64>() as usize;
+            let (surviving_records, recovered) = crate::wal::recover_from_wal_record_iter(
+                segments.iter().flat_map(|segment| segment.records.iter()),
+            );
+            (original_len, surviving_records, recovered)
+        });
         if segments.is_empty() {
             segments.push(WalSegment {
                 segment_id: 0,
@@ -565,17 +555,14 @@ impl PersistentRaftWal {
         // descriptor. Its directory lock remains held; the segment is opened
         // again on the first read or write and then retained.
         wal.active_segment = None;
-        let report = want_report.then(|| {
-            let (surviving_records, recovered) = matrixraft_recover_from_wal_records(&stored);
-            WalRecoveryReport {
-                recovered,
-                truncated_corrupt_tail: wal.truncated_corrupt_tail,
-                surviving_records,
-                removed_records: original_len.saturating_sub(surviving_records),
-                segments_scanned: wal.segments.len() as u64,
-                checksum_format: Some(matrixraft_wal_checksum_format()),
-                retained_range: Some(wal_retained_range(&wal.segments)),
-            }
+        let report = recovery.map(|(original_len, surviving_records, recovered)| WalRecoveryReport {
+            recovered,
+            truncated_corrupt_tail: wal.truncated_corrupt_tail,
+            surviving_records,
+            removed_records: original_len.saturating_sub(surviving_records),
+            segments_scanned: wal.segments.len() as u64,
+            checksum_format: Some(matrixraft_wal_checksum_format()),
+            retained_range: Some(wal_retained_range(&wal.segments)),
         });
         Ok((wal, report))
     }
@@ -1054,12 +1041,9 @@ impl PersistentRaftWal {
         let (segments, truncated_corrupt_tail) = read_wal_segments_from_dir(&self.options.dir)?;
         // Counting used to clone every retained record, payloads included.
         let original_len = self.retained_record_count() as usize;
-        let stored: Vec<_> = segments
-            .iter()
-            .flat_map(|segment| segment.records.iter().cloned())
-            .collect();
-        // One streaming pass rather than a whole-log record per stored record.
-        let (surviving_records, recovered) = matrixraft_recover_from_wal_records(&stored);
+        let (surviving_records, recovered) = crate::wal::recover_from_wal_record_iter(
+            segments.iter().flat_map(|segment| segment.records.iter()),
+        );
         self.segments = if segments.is_empty() {
             vec![WalSegment {
                 segment_id: 0,
