@@ -913,6 +913,8 @@ fn peer_transport_child() {
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
+    let overlap_lease_renewal =
+        std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_LEASE_RENEWAL").is_some() && !fresh_http;
     let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
     let checkpoint_pipeline = std::env::var_os("MATRIXRAFT_BENCH_CHECKPOINT_PIPELINE").is_some();
     if checkpoint_pipeline {
@@ -1050,6 +1052,8 @@ fn peer_transport_child() {
             let write = direct_count != 0;
             let direct_read = matches!(&request, Request::DirectReads(_));
             let direct_tick = matches!(&request, Request::DirectTick);
+            let async_lease_dispatch =
+                overlap_lease_renewal && matches!(&request, Request::DispatchLeaseRenewal);
             let transfer_target = match &request {
                 Request::TransferLeader { target, .. } => Some(*target),
                 Request::DriveTransfer { .. } => Some(id),
@@ -1079,7 +1083,7 @@ fn peer_transport_child() {
             if direct && early.is_none() {
                 let deferred_parallel =
                     std::env::var_os("MATRIXRAFT_BENCH_DEFERRED_PARALLEL").is_some();
-                if early_send || deferred_parallel || fresh_http {
+                if early_send || deferred_parallel || fresh_http || async_lease_dispatch {
                     early = Some(EarlyReplication::start(
                         root,
                         id,
@@ -1132,6 +1136,30 @@ fn peer_transport_child() {
                     continue;
                 }
                 Request::ReadLease => {
+                    if overlap_lease_renewal {
+                        if let Some(worker) = &early {
+                            while worker.pending.load(Ordering::Relaxed) > 0 {
+                                let outcome = match worker.receive.try_recv() {
+                                    Ok(outcome) => outcome,
+                                    Err(mpsc::TryRecvError::Empty) => break,
+                                    Err(error) => {
+                                        panic!("lease renewal workers disconnected: {error}")
+                                    }
+                                };
+                                worker.pending.fetch_sub(1, Ordering::Relaxed);
+                                let (_, reply) = outcome.unwrap_or_else(|(packet, error)| {
+                                    panic!(
+                                        "lease exchange with voter {} failed: {error}",
+                                        packet.to
+                                    )
+                                });
+                                for packet in reply.packets {
+                                    assert_eq!(packet.destination, id);
+                                    peer.step(&packet.bytes).unwrap();
+                                }
+                            }
+                        }
+                    }
                     let value = peer
                         .read_lease_position()
                         .unwrap()
@@ -1441,8 +1469,16 @@ fn peer_transport_child() {
                             if Some(to) == unavailable {
                                 continue;
                             }
+                            if async_lease_dispatch {
+                                traffic.packets += 1;
+                                traffic.encoded_bytes += bytes.len();
+                            }
                             worker.send[&to].send(PeerPacket { to, bytes }).unwrap();
                             worker.pending.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if async_lease_dispatch && queue.is_empty() {
+                            assert!(worker.pending.load(Ordering::Relaxed) <= count as usize * 4);
+                            break;
                         }
                     }
                     if let Some(worker) = early.as_ref().filter(|worker| {
@@ -4234,6 +4270,8 @@ fn three_voter_read_lease_measurements() {
     let sustained = std::env::var_os("MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS").is_some();
     let http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
+    let overlap_lease_renewal =
+        std::env::var_os("MATRIXRAFT_BENCH_OVERLAP_LEASE_RENEWAL").is_some() && !fresh;
     assert!(!fresh || http);
     let count = match std::env::var("MATRIXRAFT_BENCH_HTTP_READ_VOTERS").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("3") => 3,
@@ -4335,6 +4373,9 @@ fn three_voter_read_lease_measurements() {
         timings.push(start.elapsed());
         assert_eq!(value, lease_http_fixture::value(), "read {index}");
     }
+    if overlap_lease_renewal {
+        leader.request(Request::DrainDirectReplies);
+    }
     report_benchmark_boundary("workload", "end");
     if fresh {
         leader.request(Request::DrainDirectReplies);
@@ -4359,7 +4400,7 @@ fn three_voter_read_lease_measurements() {
                 .sum::<usize>()
         );
         println!(
-            "lease_renewals={renewals} reads_during_renewal={reads_during_renewal} renewal_packets={} renewal_bytes={}",
+            "lease_renewals={renewals} reads_during_renewal={reads_during_renewal} renewal_packets={} renewal_bytes={} overlapped={overlap_lease_renewal}",
             renewal_traffic.packets, renewal_traffic.encoded_bytes,
         );
     }
