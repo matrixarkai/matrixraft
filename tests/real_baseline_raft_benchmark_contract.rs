@@ -3071,6 +3071,66 @@ fn native_baseline_raft_probe_reports_runnable_partial_workloads_when_kv_binarie
     let _ = fs::remove_dir_all(root);
 }
 
+#[cfg(unix)]
+#[test]
+fn native_write_sample_records_the_partial_harness_and_measured_shape() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let kv = root.path().join("build/example/kv");
+    fs::create_dir_all(&kv).unwrap();
+    for (name, source) in [
+        ("kvserver", "#!/bin/sh\nexec sleep 60\n"),
+        (
+            "kvbench",
+            "#!/bin/sh\necho 'WRITE Takes(s): 0.125, Count: 8, OPS: 64.0, Avg(us): 100, P50(us): 80, P95(us): 120, P99(us): 150'\n",
+        ),
+    ] {
+        let path = kv.join(name);
+        fs::write(&path, source).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let adapter = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts/baseline_raft_native_kvbench_adapter.sh");
+    let result = Command::new("bash")
+        .arg(adapter)
+        .args([
+            "--workload",
+            "single_key_writes",
+            "--node-count",
+            "5",
+            "--iterations",
+            "8",
+            "--batch-size",
+            "16",
+            "--payload-size-bytes",
+            "4096",
+            "--baseline_raft-root",
+        ])
+        .arg(root.path())
+        .env_remove("BASELINE_RAFT_KVSERVER_BIN")
+        .env_remove("BASELINE_RAFT_KVBENCH_BIN")
+        .env_remove("BASELINE_RAFT_NATIVE_VOTER_LAUNCHER")
+        .env("BASELINE_RAFT_NATIVE_STARTUP_SECONDS", "0")
+        .env("BASELINE_RAFT_NATIVE_WORK_DIR", root.path().join("state"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{:?}", result);
+    let sample: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(sample["harness_kind"], "native_kvbench_partial");
+    assert_eq!(sample["implementation"], "baseline_raft");
+    assert_eq!(sample["correctness_passed"], true);
+    assert_eq!(sample["group_count"], 1);
+    assert_eq!(sample["iterations_per_workload"], 8);
+    assert_eq!(sample["batch_size"], 16);
+    assert_eq!(sample["payload_size_bytes"], 4096);
+    assert_eq!(sample["timed_iteration_count"], 8);
+    assert_eq!(sample["operations_per_timed_iteration"], 1);
+    assert_eq!(sample["total_duration_micros"], 125_000);
+    assert_eq!(sample["throughput_ops_per_sec"], 64.0);
+}
+
 #[test]
 fn a_group_count_spreads_the_work_and_is_recorded() {
     // `BenchmarkOptions` had no group count, so every comparison this harness

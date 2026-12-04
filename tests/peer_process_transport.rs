@@ -3693,7 +3693,10 @@ fn five_voter_leader_transfer_measurements() {
     let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
     let mut wal_before = 0;
     for voter in &voters {
-        wal_before += voter.request(Request::Inspect).logical_wal_bytes.unwrap();
+        wal_before += voter
+            .request(Request::InspectRange { start: 0, end: 0 })
+            .logical_wal_bytes
+            .unwrap();
         if measure_allocations {
             voter.request(Request::StartProcessAllocations);
         }
@@ -3835,7 +3838,10 @@ fn five_voter_leader_transfer_measurements() {
             totals.calls += sample.calls;
             totals.requested_bytes += sample.requested_bytes;
         }
-        wal_after += voter.request(Request::Inspect).logical_wal_bytes.unwrap();
+        wal_after += voter
+            .request(Request::InspectRange { start: 0, end: 0 })
+            .logical_wal_bytes
+            .unwrap();
         assert_application_history(voter, &expected);
     }
     drop(voters);
