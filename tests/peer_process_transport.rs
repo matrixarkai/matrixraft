@@ -4016,6 +4016,16 @@ fn a_paused_leader_does_not_serve_an_expired_lease_after_failover() {
 #[test]
 #[ignore = "run explicitly to measure five-voter read-index batches"]
 fn five_voter_read_index_measurements() {
+    let sets = std::env::var("MATRIXRAFT_BENCH_READ_SETS").map_or(
+        2048 / benchmark_read_width(),
+        |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&count| count > 0)
+                .expect("MATRIXRAFT_BENCH_READ_SETS must be positive")
+        },
+    );
     let width = benchmark_read_width();
     let directory = tempfile::tempdir().unwrap();
     let voters: Vec<_> = (1..=5)
@@ -4074,7 +4084,7 @@ fn five_voter_read_index_measurements() {
     let mut packets = 0;
     let mut bytes = 0;
     report_benchmark_boundary("workload", "start");
-    for _ in 0..2048 / width {
+    for _ in 0..sets {
         let (acknowledged, settled, reply) = leader.direct_read(width);
         assert_eq!(reply.reads.len(), width);
         assert!(acknowledged <= settled);
