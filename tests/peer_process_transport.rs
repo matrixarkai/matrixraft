@@ -3506,6 +3506,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         report_benchmark_boundary("snapshot", "start");
         let rejoin_started = Instant::now();
         voters[0] = Voter::start(state, 1, count);
+        report_benchmark_boundary("snapshot", "voter_started");
         let tick_interval = Duration::from_millis(tick_ms);
         let mut catchup_traffic = ReplicationTraffic::default();
         let caught_up = (1..=30).any(|tick| {
@@ -3552,6 +3553,10 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         assert_eq!(restored.restores, usize::from(checkpoint));
         if checkpoint {
             assert_eq!(restored.writes, checkpoint_writes);
+            println!(
+                "snapshot_application_restore_us={} snapshot_application_restore_end_unix_us={}",
+                restored.elapsed_us, restored.completed_unix_us
+            );
         }
         println!("rejoin_snapshot_restores={}", restored.restores);
         println!(
