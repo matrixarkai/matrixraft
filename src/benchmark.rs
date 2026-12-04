@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    matrixraft_production_readiness_report, ApplySnapshotFence, Config, HardState, LogEntry, LogId,
-    Membership, Peer, PersistentRaftWal, PersistentRaftWalOptions, ProductionReadinessInput,
-    ProductionReadinessReport, RaftCluster, RaftError, ReplicaRole, SnapshotMetadata, WalRecord,
+    matrixraft_production_readiness_report, ApplySnapshotFence, Config, HardState,
+    LeaderTransferOutcome, LogEntry, LogId, Membership, Peer, PersistentRaftWal,
+    PersistentRaftWalOptions, ProductionReadinessInput, ProductionReadinessReport, RaftCluster,
+    RaftError, ReplicaRole, SnapshotMetadata, WalRecord,
 };
 
 const MATRIXRAFT_BENCHMARK_MAX_ARTIFACT_AGE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -4004,18 +4005,33 @@ fn run_rustraft_runtime_workload(
             let started = clusters.iter_mut().all(|cluster| cluster.start().is_ok());
             let payload = benchmark_payload(options);
             started
-                && run_timed(
-                    options.iterations_per_workload,
-                    &mut latencies,
-                    |iteration| {
+                && (0..options.iterations_per_workload.max(1))
+                    .try_for_each(|iteration| {
                         let cluster = &mut clusters[iteration % ids.len()];
-                        cluster.propose(payload.clone())?;
-                        let target = if cluster.leader_id() == Some(1) { 2 } else { 1 };
-                        cluster.transfer_leader(target)?;
+                        for _ in 0..8 {
+                            cluster.propose(payload.clone())?;
+                        }
+                        let leader = cluster.leader_id().ok_or(RaftError::NoLeader)?;
+                        let target = leader % options.node_count.max(3) as u64 + 1;
+                        let probe = payload.clone();
+                        let start = Instant::now();
+                        if cluster.transfer_leader_outcome(target)?
+                            != LeaderTransferOutcome::Transferred
+                            || cluster.leader_id() != Some(target)
+                        {
+                            return Err(RaftError::NotLeader(target));
+                        }
+                        let position = cluster.propose(probe)?;
+                        let elapsed = start.elapsed();
+                        if cluster.safety_applied_index(target)? < position.index {
+                            return Err(RaftError::InvalidRequest(
+                                "transfer target did not apply the probe write".to_string(),
+                            ));
+                        }
+                        latencies.push(elapsed.as_nanos().max(1) as u64);
                         Ok(())
-                    },
-                )
-                .is_ok()
+                    })
+                    .is_ok()
         }
     };
     // `latencies` is nanoseconds now. The microsecond figures below are the same
