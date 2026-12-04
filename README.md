@@ -2336,6 +2336,10 @@ artifacts, and fails closed below the production workload floor:
 - payloads must be at least 4096 bytes
 - pass tolerance must be finite and no higher than 10%
 
+For `wal_fsync`, time one incremental append and sync per iteration on a
+single WAL. Reopen the WAL after timing and verify the entire committed log,
+including entries from earlier segments.
+
 For `leader_transfer_under_load`, run eight writes on the current leader before
 each observation and rotate the transfer target through the voters. Measure
 from requesting the transfer through the first successful write on the new

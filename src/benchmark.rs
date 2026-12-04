@@ -3897,26 +3897,54 @@ fn run_rustraft_runtime_workload(
         }
         BenchmarkWorkload::WalFsync => {
             let dir = temp_benchmark_dir("wal");
-            let mut wal = PersistentRaftWal::open(PersistentRaftWalOptions {
+            let wal_options = PersistentRaftWalOptions {
                 dir: dir.clone(),
                 max_records_per_segment: 128,
                 max_segment_bytes: 64 * 1024 * 1024,
                 min_keep_segments: 2,
                 fsync_on_append: true,
-            })
-            .expect("open benchmark WAL");
-            let ok = run_timed(
+            };
+            let mut wal = PersistentRaftWal::open(wal_options.clone()).expect("open benchmark WAL");
+            let payload_bytes = options.payload_size_bytes.max(1);
+            let appended = run_timed(
                 options.iterations_per_workload,
                 &mut latencies,
                 |iteration| {
                     let index = iteration as u64 + 1;
-                    wal.append(benchmark_wal_record(index, benchmark_payload(options)))?;
-                    Ok(())
+                    wal.append_built_without_report(|coverage| {
+                        Ok(benchmark_wal_record(
+                            index,
+                            vec![index as u8; payload_bytes],
+                            coverage.is_some(),
+                        ))
+                    })
                 },
             )
             .is_ok();
+            drop(wal);
+            let recovered = appended
+                && PersistentRaftWal::open(wal_options)
+                    .and_then(|mut wal| wal.recover())
+                    .is_ok_and(|report| {
+                        !report.truncated_corrupt_tail
+                            && report.surviving_records == latencies.len()
+                            && report.recovered.is_some_and(|record| {
+                                record.hard_state.committed.map(|id| id.index)
+                                    == Some(latencies.len() as u64)
+                                    && record.entries.len() == latencies.len()
+                                    && record.entries.iter().enumerate().all(|(offset, entry)| {
+                                        let index = offset as u64 + 1;
+                                        entry.log_id == (LogId { term: 1, index })
+                                            && entry.payload.len() == payload_bytes
+                                            && entry
+                                                .payload
+                                                .iter()
+                                                .all(|&value| value == index as u8)
+                                    })
+                            })
+                    });
             let _ = std::fs::remove_dir_all(dir);
-            ok
+            recovered
         }
         BenchmarkWorkload::ReadIndexReads | BenchmarkWorkload::LeaseReads => {
             let ids = benchmark_group_ids(options);
@@ -4146,9 +4174,9 @@ fn benchmark_peer(node_id: u64) -> Peer {
     }
 }
 
-fn benchmark_wal_record(index: u64, payload: Vec<u8>) -> WalRecord {
-    WalRecord {
-        entries_are_delta: false,
+fn benchmark_wal_record(index: u64, payload: Vec<u8>, entries_are_delta: bool) -> WalRecord {
+    let mut record = WalRecord {
+        entries_are_delta,
         group_id: 10,
         node_id: 1,
         hard_state: HardState {
@@ -4176,7 +4204,9 @@ fn benchmark_wal_record(index: u64, payload: Vec<u8>) -> WalRecord {
             first_retained_log_index: 1,
         },
         checksum: String::new(),
-    }
+    };
+    record.checksum = crate::matrixraft_wal_checksum(&record);
+    record
 }
 
 fn temp_benchmark_dir(name: &str) -> PathBuf {

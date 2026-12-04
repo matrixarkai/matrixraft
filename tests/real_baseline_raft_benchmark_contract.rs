@@ -3132,6 +3132,23 @@ fn native_write_sample_records_the_partial_harness_and_measured_shape() {
 }
 
 #[test]
+fn wal_fsync_workload_recovers_all_appends_after_segment_rollover() {
+    let options = BenchmarkOptions {
+        iterations_per_workload: 129,
+        payload_size_bytes: 4096,
+        ..Default::default()
+    };
+    let sample =
+        RuntimeBenchmarkRunner::new("release").run_workload(BenchmarkWorkload::WalFsync, &options);
+    assert!(sample.correctness_passed, "{sample:?}");
+    assert_eq!(
+        sample.timed_iteration_count,
+        options.iterations_per_workload
+    );
+    assert_eq!(sample.operation_count, options.iterations_per_workload);
+}
+
+#[test]
 fn a_group_count_spreads_the_work_and_is_recorded() {
     // `BenchmarkOptions` had no group count, so every comparison this harness
     // produced described a single raft group -- the one axis a multi-raft store
