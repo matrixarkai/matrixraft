@@ -2930,6 +2930,12 @@ fn five_voter_write_failover_measurements() {
     run_write_failover_measurements(5, benchmark_payload_bytes(4096));
 }
 
+#[test]
+#[ignore = "run explicitly to measure write failover with nine voters"]
+fn nine_voter_write_failover_measurements() {
+    run_write_failover_measurements(9, benchmark_payload_bytes(4096));
+}
+
 fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     const POST_FAILOVER_WRITES: usize = 256;
     let batch_size = std::env::var("MATRIXRAFT_BENCH_FAILOVER_BATCH_SIZE").map_or(1, |value| {
