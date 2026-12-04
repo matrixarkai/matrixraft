@@ -642,6 +642,34 @@ fn wal_records_written_before_base64_payloads_still_recover() {
 }
 
 #[test]
+fn reopened_legacy_segment_accepts_a_current_format_append() {
+    let dir = temp_wal_dir("legacy-append");
+    fs::create_dir_all(&dir).unwrap();
+    let segment = dir.join(format!("{:020}.wal", 0));
+    let (mut record, legacy_json) = legacy_wal_record_json(b"legacy");
+    fs::write(&segment, format!("{legacy_json}\n")).unwrap();
+
+    let mut wal = PersistentRaftWal::open(wide_segment_options(dir.clone())).unwrap();
+    let mut next = record.entries.last().unwrap().clone();
+    next.log_id.index += 1;
+    next.payload = b"new".to_vec();
+    record.hard_state.committed = Some(next.log_id.clone());
+    record.apply_snapshot_fence.commit_index = next.log_id.index;
+    record.apply_snapshot_fence.applied_index = next.log_id.index;
+    record.entries.push(next);
+    wal.append(record.clone()).unwrap();
+    drop(wal);
+
+    let mut reopened = PersistentRaftWal::open(wide_segment_options(dir.clone())).unwrap();
+    let recovered = reopened.recover().unwrap();
+    assert!(!recovered.truncated_corrupt_tail);
+    assert_eq!(recovered.surviving_records, 2);
+    assert_eq!(recovered.recovered.unwrap().entries, record.entries);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn wal_payload_encoding_shrinks_a_realistic_record() {
     // Guards the win, not the mechanism. A uniform 4 KiB payload is the case
     // where `serde_json`'s number array costs four characters a byte, and it is
