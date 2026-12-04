@@ -291,18 +291,27 @@ fn receive_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
 }
 
 fn receive_frame_into(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> bool {
-    let mut size = [0; 4];
-    match stream.read_exact(&mut size[..1]) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return false,
+    let mut read = || -> std::io::Result<()> {
+        let mut size = [0; 4];
+        stream.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        assert!(size <= 8 * 1024 * 1024);
+        bytes.resize(size, 0);
+        stream.read_exact(bytes)
+    };
+    match read() {
+        Ok(()) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            bytes.clear();
+            false
+        }
         Err(error) => panic!("read voter frame: {error}"),
     }
-    stream.read_exact(&mut size[1..]).unwrap();
-    let size = u32::from_be_bytes(size) as usize;
-    assert!(size <= 8 * 1024 * 1024);
-    bytes.resize(size, 0);
-    stream.read_exact(bytes).unwrap();
-    true
 }
 fn configure_stream(stream: &TcpStream) {
     stream.set_nodelay(true).unwrap();
@@ -1066,7 +1075,20 @@ fn peer_transport_child() {
                         }) {
                             let failed = queue.remove(index).unwrap();
                             drop_fragment = None;
-                            std::fs::write(root.join("failed-learner-fragment"), []).unwrap();
+                            let mut stream = outbound
+                                .remove(&count)
+                                .unwrap_or_else(|| connect(&voter_address(root, count)));
+                            const PREFIX_BYTES: usize = 64 * 1024;
+                            let frame_len = (failed.1.len() + 1) as u32;
+                            stream.write_all(&frame_len.to_be_bytes()).unwrap();
+                            stream.write_all(&[BINARY_STEP]).unwrap();
+                            stream.write_all(&failed.1[..PREFIX_BYTES]).unwrap();
+                            drop(stream);
+                            std::fs::write(
+                                root.join("failed-learner-fragment"),
+                                PREFIX_BYTES.to_string(),
+                            )
+                            .unwrap();
                             if report {
                                 let committed = peer.commit_index();
                                 peer.report_unreachable(count).unwrap();
@@ -3592,7 +3614,8 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
     });
     assert!(promoted, "the recovered learner must become a voter");
     if std::env::var_os("MATRIXRAFT_BENCH_LEARNER_FRAGMENT_FAILURE").is_some() {
-        assert!(root.path().join("failed-learner-fragment").exists());
+        let prefix = std::fs::read_to_string(root.path().join("failed-learner-fragment")).unwrap();
+        println!("learner_interrupted_fragment_prefix_bytes={prefix}");
     }
     let finished = Instant::now();
     let promotion_us = finished.duration_since(started).as_micros();
