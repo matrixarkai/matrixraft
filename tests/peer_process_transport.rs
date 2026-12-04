@@ -2087,7 +2087,13 @@ mod shared_processes {
                     .expect("MATRIXRAFT_BENCH_SECONDARY_QUORUM_EVERY must be between 1 and the number of rounds")
             }))
         };
-        run_tcp_quorums(count, 4096, rounds, shared, secondary_every);
+        run_tcp_quorums(
+            count,
+            benchmark_payload_bytes(4096),
+            rounds,
+            shared,
+            secondary_every,
+        );
     }
 
     fn run_tcp_quorums(
