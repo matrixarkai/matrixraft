@@ -341,7 +341,11 @@ fn configure_stream(stream: &TcpStream) {
         .unwrap();
 }
 
-fn next_ready_connection(listener: &TcpListener, idle: &mut Vec<TcpStream>) -> TcpStream {
+fn next_ready_connection(
+    listener: &TcpListener,
+    idle: &mut Vec<TcpStream>,
+    mut on_idle: impl FnMut(),
+) -> TcpStream {
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -369,6 +373,7 @@ fn next_ready_connection(listener: &TcpListener, idle: &mut Vec<TcpStream>) -> T
                 Err(error) => panic!("peek voter connection: {error}"),
             }
         }
+        on_idle();
         std::thread::sleep(Duration::from_micros(100));
     }
 }
@@ -905,11 +910,28 @@ fn peer_transport_child() {
     let mut frame = Vec::new();
     let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some()
         || std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
+    let poll_checkpoint_on_idle =
+        std::env::var_os("MATRIXRAFT_BENCH_POLL_SNAPSHOT_FINALIZATION").is_some();
+    assert!(!poll_checkpoint_on_idle || persistent);
     let mut idle = Vec::new();
+    let mut pending_checkpoint_packets = Vec::new();
+    let mut last_checkpoint_poll = Instant::now();
     listener.set_nonblocking(persistent).unwrap();
     loop {
         let mut stream = if persistent {
-            next_ready_connection(&listener, &mut idle)
+            next_ready_connection(&listener, &mut idle, || {
+                if poll_checkpoint_on_idle
+                    && peer.checkpoint_receive_pending()
+                    && last_checkpoint_poll.elapsed() >= Duration::from_millis(1)
+                {
+                    last_checkpoint_poll = Instant::now();
+                    pending_checkpoint_packets.extend(collect_ready(
+                        &mut peer,
+                        &mut applied,
+                        &mut snapshot_restores,
+                    ));
+                }
+            })
         } else {
             let (stream, _) = listener.accept().unwrap();
             configure_stream(&stream);
@@ -1243,6 +1265,10 @@ fn peer_transport_child() {
             } else {
                 collect_ready(&mut peer, &mut applied, &mut snapshot_restores)
             };
+            if !inspect_count && !pending_checkpoint_packets.is_empty() {
+                pending_checkpoint_packets.append(&mut packets);
+                packets = std::mem::take(&mut pending_checkpoint_packets);
+            }
             if controller_handoff {
                 early
                     .as_ref()
