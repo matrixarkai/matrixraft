@@ -3230,6 +3230,13 @@ fn nine_voter_write_failover_measurements() {
 
 fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     const POST_FAILOVER_WRITES: usize = 256;
+    let seed_writes = std::env::var("MATRIXRAFT_BENCH_FAILOVER_SEED_WRITES").map_or(256, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|count| (1..=256).contains(count))
+            .expect("MATRIXRAFT_BENCH_FAILOVER_SEED_WRITES must be between 1 and 256")
+    });
     let batch_size = std::env::var("MATRIXRAFT_BENCH_FAILOVER_BATCH_SIZE").map_or(1, |value| {
         value
             .parse::<usize>()
@@ -3251,8 +3258,8 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         fill_payload(&mut bytes, value);
         bytes
     };
-    let mut expected = Vec::with_capacity(513);
-    for round in 0..256 {
+    let mut expected = Vec::with_capacity(seed_writes + 1 + POST_FAILOVER_WRITES);
+    for round in 0..seed_writes {
         let payload = payload(round as u8);
         deliver(
             &voters,
