@@ -3621,6 +3621,14 @@ impl DurablePeer {
     pub fn checkpoint_receive_pending(&self) -> bool {
         !self.stopped && self.drain_through.is_none() && self.stream.finalizing()
     }
+    /// Allow two file checkpoint fragments to be sent before a reply.
+    /// Enable this only for hosts that send each peer's packets in order and
+    /// can write a second packet while the first reply is being read.
+    pub fn set_checkpoint_fragment_pipelining(&mut self, enabled: bool) -> Result<(), RaftError> {
+        self.healthy()?;
+        self.stream.pipeline_file_fragments = enabled;
+        Ok(())
+    }
     /// Share host-refilled byte quotas across checkpoint transfers and groups.
     /// Each capacity must admit a full 1 MiB fragment. None removes a limiter.
     /// Ticks do not refill these quotas; control packets are never charged.

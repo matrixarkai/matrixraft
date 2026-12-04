@@ -345,6 +345,7 @@ struct Sending {
     identity: Fragment,
     bytes: Source,
     offset: usize,
+    sent_until: usize,
     ticks: u8,
     idle: u8,
     ready: bool,
@@ -491,6 +492,7 @@ pub(super) struct Stream {
     pub(super) received_payload: Option<Arc<checkpoint_file::Blob>>,
     sending: BTreeMap<u64, Sending>,
     pub(super) send_capacity: usize,
+    pub(super) pipeline_file_fragments: bool,
     pub(super) frame_all_sends: bool,
     pub(super) packet_reserve: usize,
     last_data_to: u64,
@@ -520,6 +522,7 @@ impl Stream {
             spool_directory,
             sending: BTreeMap::new(),
             send_capacity: 1,
+            pipeline_file_fragments: false,
             frame_all_sends: false,
             packet_reserve: 0,
             last_data_to: 0,
@@ -702,6 +705,7 @@ impl Stream {
                 },
                 bytes: Source::Memory(bytes.into()),
                 offset: 0,
+                sent_until: 0,
                 ticks: 0,
                 idle: 0,
                 ready: true,
@@ -757,6 +761,7 @@ impl Stream {
                 },
                 bytes: source,
                 offset: 0,
+                sent_until: 0,
                 ticks: 0,
                 idle: 0,
                 ready: true,
@@ -782,6 +787,7 @@ impl Stream {
             if !leader || sending.identity.term != term || sending.idle >= 100 {
                 return false;
             } else if sending.ticks >= 10 {
+                sending.sent_until = sending.offset;
                 sending.ready = true;
                 sending.probe_ready = true;
                 sending.ticks = 0;
@@ -815,6 +821,7 @@ impl Stream {
         {
             // Keep the acknowledged prefix and the idle expiry. A local
             // delivery failure is not evidence of receiver progress.
+            sending.sent_until = sending.offset;
             sending.ready = true;
             sending.probe_ready = true;
             sending.ticks = 0;
@@ -842,14 +849,16 @@ impl Stream {
             // A retried sender can reuse an aligned prefix retained by the
             // receiver from an earlier attempt with this exact identity.
             sending.offset = part.offset as usize;
+            sending.sent_until = sending.sent_until.max(sending.offset);
             sending.idle = 0;
             sending.ticks = 0;
-            sending.ready = true;
+            sending.ready = sending.sent_until == sending.offset;
             sending.locally_deferred = false;
             sending.probe_ready = true;
         } else if part.offset == 0 && sending.offset != 0 {
             // The receiver restarted or discarded an expired partial transfer.
             sending.offset = 0;
+            sending.sent_until = 0;
             sending.idle = 0;
             sending.ready = true;
             sending.ticks = 0;
@@ -1065,7 +1074,7 @@ impl Stream {
         Ok(Some(message))
     }
     pub(super) fn packets(&mut self, group: u64) -> Result<Vec<PeerPacket>, RaftError> {
-        let mut file_packet = None;
+        let mut file_packets = None;
         let mut parts = Vec::new();
         if let Some(ack) = self.ack.take() {
             parts.push(ack);
@@ -1088,19 +1097,44 @@ impl Stream {
                         };
                         let size = end - sending.offset;
                         if part.file_backed {
-                            file_packet = Some((
-                                parts.len(),
-                                PeerPacket {
+                            let mut packets = Vec::with_capacity(2);
+                            packets.push(PeerPacket {
+                                to,
+                                bytes: sending.bytes.encode_file_fragment(
+                                    &part,
+                                    group,
+                                    sending.offset,
+                                    size,
+                                    self.packet_reserve,
+                                )?,
+                            });
+                            sending.sent_until = end;
+                            // Keep quota-controlled transfers at one fragment per grant.
+                            // Ordered transports can deliver the second fragment while
+                            // the first acknowledgment is still on its return path.
+                            if self.pipeline_file_fragments
+                                && self.send_quota.is_none()
+                                && end < sending.bytes.len()
+                            {
+                                let next_end =
+                                    (end + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
+                                let next = Fragment {
+                                    offset: end as u64,
+                                    ..part
+                                };
+                                packets.push(PeerPacket {
                                     to,
                                     bytes: sending.bytes.encode_file_fragment(
-                                        &part,
+                                        &next,
                                         group,
-                                        sending.offset,
-                                        size,
+                                        end,
+                                        next_end - end,
                                         self.packet_reserve,
                                     )?,
-                                },
-                            ));
+                                });
+                                sending.sent_until = next_end;
+                            }
+                            file_packets = Some((parts.len(), packets));
                         } else {
                             parts.push(Fragment {
                                 data: sending.bytes.fragment(sending.offset, size)?,
@@ -1145,8 +1179,8 @@ impl Stream {
                 })
             })
             .collect::<Result<Vec<_>, RaftError>>()?;
-        if let Some((index, packet)) = file_packet {
-            packets.insert(index, packet);
+        if let Some((index, file_packets)) = file_packets {
+            packets.splice(index..index, file_packets);
         }
         Ok(packets)
     }
@@ -2509,6 +2543,7 @@ mod file_tests {
             ..Default::default()
         };
         let mut sender = Stream::new(dir.path().to_path_buf());
+        sender.pipeline_file_fragments = true;
         sender.start_file(metadata, Arc::clone(&blob)).unwrap();
         drop(blob);
         // Removing the pathname proves subsequent reads use the retained handle.
@@ -2555,6 +2590,31 @@ mod file_tests {
                 assert!(direct.capacity() >= direct.len() + 32);
             }
         }
+        let packets = sender.packets(17).unwrap();
+        let offsets = |packets: Vec<PeerPacket>| {
+            packets
+                .into_iter()
+                .map(|packet| {
+                    let envelope = Packet::decode(packet.bytes.as_slice()).unwrap();
+                    Fragment::decode(envelope.message).unwrap().offset
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offsets(packets), vec![0, SNAPSHOT_FRAGMENT_BYTES as u64]);
+
+        let first_ack = sender.sending[&2]
+            .identity
+            .acknowledgment(SNAPSHOT_FRAGMENT_BYTES as u64);
+        assert!(!sender.acknowledge(&first_ack));
+        assert!(sender.packets(17).unwrap().is_empty());
+        sender.retry_failed_delivery(2);
+        assert_eq!(
+            offsets(sender.packets(17).unwrap()),
+            vec![
+                SNAPSHOT_FRAGMENT_BYTES as u64,
+                2 * SNAPSHOT_FRAGMENT_BYTES as u64
+            ]
+        );
         std::fs::rename(&moved, &original).unwrap();
         sender.completed_send(2);
         assert!(!original.exists());
