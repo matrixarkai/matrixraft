@@ -268,6 +268,11 @@ fn exercise_with_quotas(length: u64, limited: bool) {
     let mut peers: BTreeMap<_, _> = (1..=3)
         .map(|id| (id, DurablePeer::open(options(id)).unwrap()))
         .collect();
+    peers
+        .get_mut(&1)
+        .unwrap()
+        .set_checkpoint_fragment_pipelining(true)
+        .unwrap();
     let mut states = BTreeMap::new();
     peers.get_mut(&1).unwrap().campaign().unwrap();
     drive(&mut peers, &mut states, None);

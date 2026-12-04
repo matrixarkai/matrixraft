@@ -897,6 +897,11 @@ fn peer_transport_child() {
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
     let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
+    let checkpoint_pipeline = std::env::var_os("MATRIXRAFT_BENCH_CHECKPOINT_PIPELINE").is_some();
+    if checkpoint_pipeline {
+        assert!(early_send, "checkpoint pipelining requires early transport");
+        peer.set_checkpoint_fragment_pipelining(true).unwrap();
+    }
     let mut frame = Vec::new();
     let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some()
         || std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
@@ -1021,7 +1026,7 @@ fn peer_transport_child() {
                         count,
                         &mut peer,
                         early_send,
-                        fresh_http,
+                        fresh_http || checkpoint_pipeline,
                         unavailable,
                     ));
                 }
