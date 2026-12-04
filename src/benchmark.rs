@@ -3923,26 +3923,21 @@ fn run_rustraft_runtime_workload(
             .is_ok();
             drop(wal);
             let recovered = appended
-                && PersistentRaftWal::open(wal_options)
-                    .and_then(|mut wal| wal.recover())
-                    .is_ok_and(|report| {
-                        !report.truncated_corrupt_tail
-                            && report.surviving_records == latencies.len()
-                            && report.recovered.is_some_and(|record| {
-                                record.hard_state.committed.map(|id| id.index)
-                                    == Some(latencies.len() as u64)
-                                    && record.entries.len() == latencies.len()
-                                    && record.entries.iter().enumerate().all(|(offset, entry)| {
-                                        let index = offset as u64 + 1;
-                                        entry.log_id == (LogId { term: 1, index })
-                                            && entry.payload.len() == payload_bytes
-                                            && entry
-                                                .payload
-                                                .iter()
-                                                .all(|&value| value == index as u8)
-                                    })
-                            })
-                    });
+                && PersistentRaftWal::open_recovered(wal_options).is_ok_and(|(_, report)| {
+                    !report.truncated_corrupt_tail
+                        && report.surviving_records == latencies.len()
+                        && report.recovered.is_some_and(|record| {
+                            record.hard_state.committed.map(|id| id.index)
+                                == Some(latencies.len() as u64)
+                                && record.entries.len() == latencies.len()
+                                && record.entries.iter().enumerate().all(|(offset, entry)| {
+                                    let index = offset as u64 + 1;
+                                    entry.log_id == (LogId { term: 1, index })
+                                        && entry.payload.len() == payload_bytes
+                                        && entry.payload.iter().all(|&value| value == index as u8)
+                                })
+                        })
+                });
             let _ = std::fs::remove_dir_all(dir);
             recovered
         }
