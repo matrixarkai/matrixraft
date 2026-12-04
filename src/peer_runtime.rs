@@ -4625,7 +4625,14 @@ impl DurablePeer {
             entries: Vec::with_capacity(entry_count),
             ..Default::default()
         };
-        message.merge(original_message).map_err(invalid)?;
+        if let Some(owned) = owned {
+            // Let the protobuf decoder slice the input before copying data
+            // into the entry buffers owned by the consensus core.
+            message.merge(owned.slice_ref(original_message))
+        } else {
+            message.merge(original_message)
+        }
+        .map_err(invalid)?;
         let mut validation = Vec::new();
         let canonical = if message.snapshot.is_none() {
             exact_message_without_snapshot(&message, original_message, &mut validation)
@@ -6601,7 +6608,14 @@ mod tests {
             from: 1,
             to: 2,
             term: 1,
-            msg_type: MessageType::MsgHeartbeat as i32,
+            msg_type: MessageType::MsgAppend as i32,
+            entries: vec![Entry {
+                index: 1,
+                term: 1,
+                data: vec![7; 512],
+                ..Default::default()
+            }],
+            commit: 1,
             ..Default::default()
         };
         let valid = encode_packet(17, &message).unwrap();
@@ -6630,6 +6644,13 @@ mod tests {
         assert_eq!(frame, valid);
         assert_eq!(frame.as_ptr(), pointer);
         assert_eq!(peer.term(), 1);
+        let mut applied = Vec::new();
+        peer.process_ready(|_, payload| {
+            applied.extend_from_slice(payload);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(applied, vec![7; 512]);
     }
 
     #[test]
