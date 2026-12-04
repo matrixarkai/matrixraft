@@ -29,9 +29,22 @@ struct PeerAllocations {
 }
 
 thread_local! {
+    static APPLY_TIMES: std::cell::RefCell<Vec<u128>> = const { std::cell::RefCell::new(Vec::new()) };
     static ALLOCATIONS: Cell<PeerAllocations> = const {
         Cell::new(PeerAllocations { calls: 0, requested_bytes: 0 })
     };
+}
+
+fn measure_follower_apply() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("MATRIXRAFT_BENCH_FOLLOWER_APPLY_TIMES").is_some())
+}
+
+fn unix_micros() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_micros()
 }
 
 fn count_allocation(bytes: usize) {
@@ -113,6 +126,7 @@ enum Request {
         end: usize,
     },
     AppliedCount,
+    ApplyTimes,
     InspectMembership,
     CreateCheckpoint {
         compress: bool,
@@ -513,6 +527,9 @@ fn collect_ready(
         |_, bytes| {
             if !bytes.is_empty() {
                 applied.borrow_mut().push(bytes.to_vec());
+                if measure_follower_apply() {
+                    APPLY_TIMES.with(|times| times.borrow_mut().push(unix_micros()));
+                }
             }
             Ok(())
         },
@@ -827,6 +844,9 @@ fn peer_transport_child() {
     let pending = root.join(format!("{id}.pending"));
     std::fs::write(&pending, address).unwrap();
     std::fs::rename(pending, root.join(format!("{id}.addr"))).unwrap();
+    if measure_follower_apply() {
+        APPLY_TIMES.with(|times| times.borrow_mut().reserve(512));
+    }
     let mut snapshot_restores = SnapshotRestoreSample {
         track_promotion: learner_bootstrap && id == count,
         ..Default::default()
@@ -1021,6 +1041,10 @@ fn peer_transport_child() {
                         .into_iter()
                         .map(|packet| (packet.to, packet.bytes))
                         .collect();
+                }
+                Request::ApplyTimes => {
+                    APPLY_TIMES.with(|times| send(&mut stream, &*times.borrow()));
+                    continue;
                 }
                 Request::ReadLease => {
                     let value = peer
@@ -1758,6 +1782,7 @@ impl Voter {
             }
             let ack = receive_frame(stream).expect("leader closed before committing the write");
             let committed = started.elapsed();
+            let acknowledged_unix_us = measure_follower_apply().then(unix_micros);
             if ack == [WRITE_NOT_LEADER] {
                 return None;
             }
@@ -1768,6 +1793,7 @@ impl Voter {
             Some((
                 QuorumMeasurement {
                     client_time: committed,
+                    acknowledged_unix_us,
                     initial_ready_us: reply.initial_ready_us,
                     post_ready_us: reply.post_ready_us,
                     ready_started_unix_us: reply.ready_started_unix_us,
@@ -1798,6 +1824,7 @@ impl Voter {
 }
 
 struct QuorumMeasurement {
+    acknowledged_unix_us: Option<u128>,
     client_time: Duration,
     initial_ready_us: u64,
     post_ready_us: u64,
@@ -2654,12 +2681,24 @@ fn run_durable_batch(
                 .unwrap();
         }
     }
+    let mut acknowledged_at = if measure_follower_apply() {
+        assert!(
+            direct && batch_size == 1,
+            "follower timing requires direct single writes"
+        );
+        Vec::with_capacity(proposals)
+    } else {
+        Vec::new()
+    };
     report_benchmark_boundary("workload", "start");
     let workload_start = Instant::now();
     for entries in expected.chunks(batch_size) {
         let started = Instant::now();
         let batch = if direct {
             let (committed, traffic) = voters[0].direct_write(entries, multi_entry);
+            if let Some(at) = committed.acknowledged_unix_us {
+                acknowledged_at.push(at);
+            }
             commit_times.push(committed);
             traffic
         } else {
@@ -2749,11 +2788,32 @@ fn run_durable_batch(
         allocations.requested_bytes += after.requested_bytes - before.requested_bytes;
     }
     assert!(allocations.calls > 0 && allocations.requested_bytes > 0);
+    let apply_times = measure_follower_apply().then(|| {
+        assert_eq!(acknowledged_at.len(), proposals);
+        let times: Vec<Vec<u128>> = voters
+            .iter()
+            .map(|voter| voter.exchange(Request::ApplyTimes))
+            .collect();
+        for series in &times {
+            assert_eq!(series.len(), proposals);
+            assert!(series.windows(2).all(|pair| pair[0] <= pair[1]));
+        }
+        (acknowledged_at, times)
+    });
     // Kill every process without a graceful flush; acknowledged WAL writes must survive.
     drop(voters);
     let recovered = start();
     for voter in &recovered {
         assert_application_history(voter, &expected);
+    }
+    if let Some((acknowledged_at, apply_times)) = apply_times {
+        println!(
+            "follower_apply_times={}",
+            serde_json::json!({
+                "client_ack_unix_us": acknowledged_at,
+                "voter_apply_unix_us": apply_times,
+            }),
+        );
     }
     exchange_times.sort_unstable();
     if direct {
