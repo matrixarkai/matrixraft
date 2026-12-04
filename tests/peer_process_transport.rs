@@ -1211,7 +1211,13 @@ fn peer_transport_child() {
                 0
             };
             let ready_started = direct.then(Instant::now);
-            let mut packets = collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+            let mut packets = if inspect_count {
+                // A progress sample has no packet delivery path. Leave Ready
+                // for the next transport exchange, including final snapshot acknowledgments.
+                Vec::new()
+            } else {
+                collect_ready(&mut peer, &mut applied, &mut snapshot_restores)
+            };
             if controller_handoff {
                 early
                     .as_ref()
