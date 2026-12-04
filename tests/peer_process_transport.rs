@@ -3460,19 +3460,31 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             checkpoint_started.elapsed().as_micros(),
         );
     }
-    if retained_tail_writes != 0 {
+    let trials = std::env::var("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS").map_or(1, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|trials| (1..=128).contains(trials))
+            .expect("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS must be between 1 and 128")
+    });
+    let tail: Vec<_> = (0..retained_tail_writes)
+        .map(|round| payload(0xa0 + round))
+        .collect();
+    let append_tail = |voters: &[Voter]| {
+        if tail.is_empty() {
+            return;
+        }
         for (index, voter) in voters.iter().enumerate().skip(1) {
             if index != leader {
                 voter.connection.borrow_mut().take();
             }
         }
-        for round in 0..retained_tail_writes {
-            let write = payload(0xa0 + round);
-            voters[leader].direct_write(std::slice::from_ref(&write), false);
-            expected.push(write);
+        for write in &tail {
+            voters[leader].direct_write(std::slice::from_ref(write), false);
         }
         voters[leader].request(Request::CloseDirectPeers);
-    }
+    };
+    expected.extend(tail.iter().cloned());
     let measure_rejoin =
         remote_allocations && std::env::var_os("MATRIXRAFT_PROCESS_TEST_ALLOC_ON_REOPEN").is_some();
     let catch_up = |voters: &mut [Voter], state: &Path| {
@@ -3562,18 +3574,12 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             expected.iter().map(Vec::len).sum::<usize>(),
         );
     };
-    let trials = std::env::var("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS").map_or(1, |value| {
-        value
-            .parse::<usize>()
-            .ok()
-            .filter(|trials| (1..=128).contains(trials))
-            .expect("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS must be between 1 and 128")
-    });
     let mut trial_state = None;
     if trials == 1 {
+        append_tail(&voters);
         catch_up(&mut voters, root.path());
     } else {
-        assert!(cfg!(target_os = "linux") && file_backed && retained_tail_writes == 0);
+        assert!(cfg!(target_os = "linux") && file_backed);
         let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT").is_some();
         for trial in 1..=trials {
             for voter in &mut voters {
@@ -3599,6 +3605,10 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                 compress,
                 file_backed,
             });
+            if !tail.is_empty() {
+                voters[leader].request(Request::SuppressDirectVoter(Some(1)));
+                append_tail(&voters);
+            }
             println!("stream_install_trial={trial}");
             catch_up(&mut voters, state.path());
             trial_state = Some(state);
