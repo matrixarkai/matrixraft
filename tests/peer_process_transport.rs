@@ -156,6 +156,9 @@ struct SnapshotRestoreSample {
     promotion_applied_unix_us: Option<u128>,
     elapsed_us: u128,
     completed_unix_us: u128,
+    frame_received_unix_us: Option<u128>,
+    finalization_enqueued_unix_us: Option<u128>,
+    application_started_unix_us: Option<u128>,
     restores: usize,
     writes: usize,
     allocation_requested_bytes: usize,
@@ -544,6 +547,9 @@ fn collect_ready(
         },
         |_, reader, length| {
             let started = Instant::now();
+            snapshot_restores.application_started_unix_us = snapshot_restores
+                .frame_received_unix_us
+                .map(|_| unix_micros());
             let before = ALLOCATIONS.get();
             let restored = if std::env::var_os("PARITY_STREAM_CHECKPOINT_VALUES").is_some() {
                 restore_uncompressed_entries(reader, length)
@@ -918,6 +924,8 @@ fn peer_transport_child() {
         std::env::var_os("MATRIXRAFT_BENCH_WAIT_FOR_CHECKPOINT_REPLY").is_some();
     assert!(!poll_checkpoint_on_idle || persistent);
     assert!(!wait_for_checkpoint_reply || poll_checkpoint_on_idle);
+    let report_checkpoint_stages =
+        std::env::var_os("MATRIXRAFT_BENCH_REPORT_CHECKPOINT_STAGES").is_some();
     let mut deferred_checkpoint_reply: Option<(TcpStream, PacketReply)> = None;
     let mut idle = Vec::new();
     let mut pending_checkpoint_packets = Vec::new();
@@ -1177,11 +1185,21 @@ fn peer_transport_child() {
                     }
                 }
                 Request::Step(mut bytes) => {
+                    let receive_started = (report_checkpoint_stages
+                        && (bytes.starts_with(&[8, 3]) || bytes.starts_with(&[8, 6]))
+                        && !peer.checkpoint_receive_pending())
+                    .then(unix_micros);
                     if binary {
                         peer.step_reusing_buffer(&mut bytes).unwrap();
                         frame = bytes;
                     } else {
                         peer.step_owned(bytes).unwrap();
+                    }
+                    if let Some(received) =
+                        receive_started.filter(|_| peer.checkpoint_receive_pending())
+                    {
+                        snapshot_restores.frame_received_unix_us = Some(received);
+                        snapshot_restores.finalization_enqueued_unix_us = Some(unix_micros());
                     }
                 }
                 Request::DriveTransfer { packet, probe } => {
@@ -3711,6 +3729,15 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         assert_eq!(restored.restores, usize::from(checkpoint));
         if checkpoint {
             assert_eq!(restored.writes, checkpoint_writes);
+            if let (Some(received), Some(enqueued), Some(started)) = (
+                restored.frame_received_unix_us,
+                restored.finalization_enqueued_unix_us,
+                restored.application_started_unix_us,
+            ) {
+                println!(
+                    "snapshot_frame_received_unix_us={received} snapshot_finalization_enqueued_unix_us={enqueued} snapshot_application_started_unix_us={started}"
+                );
+            }
             println!(
                 "snapshot_application_restore_us={} snapshot_application_restore_end_unix_us={}",
                 restored.elapsed_us, restored.completed_unix_us
