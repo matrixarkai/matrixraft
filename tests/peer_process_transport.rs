@@ -1934,7 +1934,8 @@ impl Voter {
                 send_frame(stream, Some(tag), &encoded);
             }
             let ack = receive_frame(stream).expect("leader closed before committing the write");
-            let committed = started.elapsed();
+            let acknowledged = Instant::now();
+            let committed = acknowledged.duration_since(started);
             let acknowledged_unix_us = measure_follower_apply().then(unix_micros);
             if ack == [WRITE_NOT_LEADER] {
                 return None;
@@ -1946,6 +1947,7 @@ impl Voter {
             Some((
                 QuorumMeasurement {
                     client_time: committed,
+                    acknowledged,
                     acknowledged_unix_us,
                     initial_ready_us: reply.initial_ready_us,
                     post_ready_us: reply.post_ready_us,
@@ -1979,6 +1981,7 @@ impl Voter {
 struct QuorumMeasurement {
     acknowledged_unix_us: Option<u128>,
     client_time: Duration,
+    acknowledged: Instant,
     initial_ready_us: u64,
     post_ready_us: u64,
     ready_started_unix_us: u64,
@@ -3390,12 +3393,32 @@ fn run_durable_batch(
     } else {
         Vec::new()
     };
+    let gate_workload = std::env::var("MATRIXRAFT_BENCH_GATE_WRITE_WORKLOAD").ok();
+    let gate_width = if gate_workload.as_deref() == Some("batched_writes") {
+        16
+    } else {
+        batch_size
+    };
+    let mut gate_times = Vec::new();
+    let mut gate_started = None;
+    if gate_workload.is_some() {
+        assert!(direct && proposals % gate_width == 0 && gate_width % batch_size == 0);
+    }
     report_benchmark_boundary("workload", "start");
     let workload_start = Instant::now();
-    for entries in expected.chunks(batch_size) {
+    for (batch_index, entries) in expected.chunks(batch_size).enumerate() {
         let started = Instant::now();
+        let first = batch_index * batch_size;
+        if gate_workload.is_some() && first % gate_width == 0 {
+            gate_started = Some(started);
+        }
         let batch = if direct {
             let (committed, traffic) = voters[0].direct_write(entries, multi_entry);
+            if let Some(start) = gate_started.filter(|_| (first + entries.len()) % gate_width == 0)
+            {
+                gate_started = None;
+                gate_times.push(committed.acknowledged.duration_since(start).as_nanos());
+            }
             if let Some(at) = committed.acknowledged_unix_us {
                 acknowledged_at.push(at);
             }
@@ -3521,6 +3544,18 @@ fn run_durable_batch(
         expected.len(),
         recovered.len()
     );
+    if let Some(workload) = gate_workload {
+        assert_eq!(gate_times.len() * gate_width, proposals);
+        println!(
+            "gate_write_samples={}",
+            serde_json::json!({
+                "workload": workload,
+                "payload_bytes": payload_bytes,
+                "operations_per_timed_iteration": gate_width,
+                "timed_set_nanos": gate_times,
+            }),
+        );
+    }
     if let Some((acknowledged_at, apply_times)) = apply_times {
         println!(
             "follower_apply_times={}",
@@ -4200,6 +4235,19 @@ fn five_voter_single_key_write_measurements() {
             .expect("MATRIXRAFT_BENCH_PROPOSALS must be between 1 and 512")
     });
     run_durable_batch(5, benchmark_payload_bytes(4096), proposals, 1, false, false);
+}
+
+#[test]
+#[ignore = "run explicitly to measure the distributed write gate workloads"]
+fn five_voter_write_gate_measurements() {
+    let workload = std::env::var("MATRIXRAFT_BENCH_GATE_WRITE_WORKLOAD").unwrap();
+    let (proposals, batch_size) = match workload.as_str() {
+        "single_key_writes" => (128, 1),
+        "batched_writes" => (128 * 16, 1),
+        "replication_batching" => (128 * 16, 16),
+        _ => panic!("unsupported write workload"),
+    };
+    run_durable_batch(5, 4096, proposals, batch_size, batch_size > 1, false);
 }
 
 #[test]
