@@ -2098,24 +2098,31 @@ impl Journal {
         suffix.durable_commands = entries.iter().any(commands::is_command);
         let overhead = suffix.encoded_len();
         let mut size = overhead;
-        for entry in entries {
+        let mut start = 0;
+        for (index, entry) in entries.iter().enumerate() {
             let length = entry.encoded_len();
             let field = 1 + prost::encoding::encoded_len_varint(length as u64) + length;
             if overhead.saturating_add(field) > LIMIT {
                 return Err(storage_error("peer WAL entry exceeds record bound"));
             }
-            if !suffix.entries.is_empty()
-                && (suffix.entries.len() == 1024 || size.saturating_add(field) > 1024 * 1024)
+            if index > start && (index - start == 1024 || size.saturating_add(field) > 1024 * 1024)
             {
-                replacement.write_record_into(&suffix, &mut record_buffer)?;
-                suffix.entries.clear();
+                replacement.write_decoded_entry_record_into(
+                    &suffix,
+                    &entries[start..index],
+                    &mut record_buffer,
+                )?;
+                start = index;
                 size = overhead;
             }
-            suffix.entries.push(entry.encode_to_vec().into());
             size += field;
         }
-        if !suffix.entries.is_empty() {
-            replacement.write_record_into(&suffix, &mut record_buffer)?;
+        if start < entries.len() {
+            replacement.write_decoded_entry_record_into(
+                &suffix,
+                &entries[start..],
+                &mut record_buffer,
+            )?;
         }
         if hs != &floor_state {
             replacement.write_record_into(&batch(options, Some(hs), &[]), &mut record_buffer)?;
