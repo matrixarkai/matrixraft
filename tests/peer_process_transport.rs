@@ -610,12 +610,16 @@ impl EarlyReplication {
         pipeline: bool,
         unavailable: Option<u64>,
     ) -> Self {
+        let preconnect =
+            !pipeline && std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_PRECONNECT").is_some();
+        let ready = preconnect.then(mpsc::channel);
         let (complete, receive) = mpsc::channel();
         let mut send = BTreeMap::new();
         let mut workers = Vec::new();
         for to in (1..=count).filter(|&id| id != local && Some(id) != unavailable) {
             let (dispatch, work) = mpsc::channel::<PeerPacket>();
             let complete = complete.clone();
+            let connected = ready.as_ref().map(|(send, _)| send.clone());
             let root = root.to_owned();
             workers.push(std::thread::spawn(move || {
                 if pipeline {
@@ -642,7 +646,11 @@ impl EarlyReplication {
                     });
                     return;
                 }
-                let mut connection = None;
+                let mut connection = connected.map(|connected| {
+                    let stream = connect(&voter_address(&root, to));
+                    connected.send(()).unwrap();
+                    stream
+                });
                 for packet in work {
                     let stream =
                         connection.get_or_insert_with(|| connect(&voter_address(&root, to)));
@@ -657,6 +665,14 @@ impl EarlyReplication {
                 }
             }));
             send.insert(to, dispatch);
+        }
+        if let Some((send, receive)) = ready {
+            drop(send);
+            for _ in &workers {
+                receive
+                    .recv()
+                    .expect("replication worker failed to connect");
+            }
         }
         let replication = Self {
             send,
@@ -3952,8 +3968,24 @@ fn five_voter_leader_transfer_measurements() {
             .map(|id| Voter::start(root.path(), id, 5))
             .collect::<Vec<_>>()
     };
-    let voters = start();
+    let mut voters = start();
     deliver(&voters, voters[0].request(Request::Campaign).packets);
+    if std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_PRECONNECT").is_some() {
+        assert!(
+            persistent && std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some(),
+            "preconnecting requires persistent parallel replication",
+        );
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for voter in &mut voters {
+                scope.spawn(move || voter.direct_control(BINARY_DRAIN_DIRECT_REPLIES));
+            }
+        });
+        println!(
+            "transfer_connection_setup_us={}",
+            started.elapsed().as_micros()
+        );
+    }
     let measure_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
     let mut wal_before = 0;
     for voter in &voters {
