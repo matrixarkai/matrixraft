@@ -546,7 +546,7 @@ impl PersistentRaftWal {
             expected_active_len: None,
             active_covered: None,
         };
-        wal.active_covered = wal.covered_from_segments();
+        wal.active_covered = wal.covered_from_loaded_segments();
         // Coverage has been folded, so the decoded records have served their
         // purpose in memory. The files remain the source of truth for lazy
         // inspection and compaction.
@@ -698,11 +698,12 @@ impl PersistentRaftWal {
             .sum()
     }
 
-    fn covered_from_segments(&self) -> Option<(LogIndex, LogIndex, Term)> {
-        let mut entries: Vec<LogEntry> = Vec::new();
+    fn covered_from_loaded_segments(&self) -> Option<(LogIndex, LogIndex, Term)> {
+        // Both callers have just decoded the segments and have not released
+        // their records yet. Coverage needs only borrowed entries.
+        let mut entries = Vec::new();
         for segment in &self.segments {
-            let records = self.segment_records(segment).ok()?;
-            entries = matrixraft_fold_wal_entries_from(entries, records.iter());
+            crate::wal::fold_wal_entry_references(&mut entries, &segment.records);
         }
         let first = entries.first()?;
         let last = entries.last()?;
@@ -1069,7 +1070,7 @@ impl PersistentRaftWal {
         self.expected_active_len = None;
         self.active_segment_needs_sync = true;
         self.next_segment_id = active_id + 1;
-        self.active_covered = self.covered_from_segments();
+        self.active_covered = self.covered_from_loaded_segments();
         self.release_segment_records();
         self.active_segment = None;
         let observed_corrupt_tail = self.truncated_corrupt_tail || truncated_corrupt_tail;
