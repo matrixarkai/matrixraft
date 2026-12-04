@@ -1956,6 +1956,8 @@ mod shared_processes {
         HoldElections,
         Tick,
         Propose([Option<Vec<u8>>; 2]),
+        DirectPropose([Option<Vec<u8>>; 2]),
+        CloseDirectConnections,
         Step(Vec<(usize, Vec<u8>)>),
         Inspect,
         ProcessAllocations(bool),
@@ -1971,10 +1973,21 @@ mod shared_processes {
         allocations: PeerAllocations,
         leaders: [bool; 2],
         ready_nanos: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct: Option<DirectGroupReply>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct DirectGroupReply {
+        packets: usize,
+        bytes: usize,
+        proposal_ready_nanos: u64,
     }
 
     const GROUP_PROPOSE: u8 = 0x90;
     const GROUP_STEP: u8 = 0x91;
+    const GROUP_DIRECT_PROPOSE: u8 = 0x92;
+    const GROUP_COMMITTED: u8 = 0x93;
 
     #[derive(prost::Message)]
     struct GroupPacket {
@@ -2013,45 +2026,172 @@ mod shared_processes {
             .collect()
     }
 
+    fn group_entries(payloads: [Option<Vec<u8>>; 2]) -> Vec<u8> {
+        prost::Message::encode_to_vec(&DirectGroup {
+            entries: payloads
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect(),
+        })
+    }
+
+    fn receive_group_reply(stream: &mut TcpStream) -> GroupReply {
+        use prost::Message as _;
+        let frame = receive_frame(stream).expect("group voter closed before replying");
+        let frame = GroupFrame::decode(frame.as_slice()).unwrap();
+        let mut reply: GroupReply = serde_json::from_slice(&frame.metadata).unwrap();
+        reply.packets = take_group_packets(frame);
+        reply
+    }
+
+    fn exchange_group_step(stream: &mut TcpStream, packets: Vec<(usize, Vec<u8>)>) -> GroupReply {
+        let frame = GroupFrame {
+            packets: push_group_packets(
+                packets
+                    .into_iter()
+                    .map(|(group, bytes)| (0, group, bytes))
+                    .collect(),
+            ),
+            metadata: Vec::new(),
+        };
+        send_frame(
+            stream,
+            Some(GROUP_STEP),
+            &prost::Message::encode_to_vec(&frame),
+        );
+        receive_group_reply(stream)
+    }
+
     fn exchange_group_packets(voter: &Voter, request: GroupRequest) -> GroupReply {
         if std::env::var_os("MATRIXRAFT_BENCH_BINARY_GROUP_PACKETS").is_none() {
             return voter.exchange(request);
         }
-        use prost::Message as _;
-        let (tag, bytes) = match request {
-            GroupRequest::Propose(payloads) => (
-                GROUP_PROPOSE,
-                DirectGroup {
-                    entries: payloads
-                        .into_iter()
-                        .map(Option::unwrap_or_default)
-                        .collect(),
-                }
-                .encode_to_vec(),
-            ),
-            GroupRequest::Step(packets) => (
-                GROUP_STEP,
-                GroupFrame {
-                    packets: push_group_packets(
-                        packets
-                            .into_iter()
-                            .map(|(group, bytes)| (0, group, bytes))
-                            .collect(),
-                    ),
-                    metadata: Vec::new(),
-                }
-                .encode_to_vec(),
-            ),
+        voter.with_connection(|stream| match request {
+            GroupRequest::Propose(payloads) => {
+                send_frame(stream, Some(GROUP_PROPOSE), &group_entries(payloads));
+                receive_group_reply(stream)
+            }
+            GroupRequest::Step(packets) => exchange_group_step(stream, packets),
             _ => unreachable!("only data-bearing requests use binary frames"),
-        };
-        voter.with_connection(|stream| {
-            send_frame(stream, Some(tag), &bytes);
-            let frame = receive_frame(stream).expect("group voter closed before replying");
-            let frame = GroupFrame::decode(frame.as_slice()).unwrap();
-            let mut reply: GroupReply = serde_json::from_slice(&frame.metadata).unwrap();
-            reply.packets = take_group_packets(frame);
-            reply
         })
+    }
+
+    fn collect_group_ready(
+        peers: &mut [DurablePeer; 2],
+        coordinator: &SharedWalDurability,
+        shared: bool,
+        applied: &mut [Vec<Vec<u8>>; 2],
+        results: &mut Vec<Result<Vec<PeerPacket>, matrixraft::RaftError>>,
+    ) -> Vec<(u64, usize, Vec<u8>)> {
+        let mut apply = |group: usize, batch: matrixraft::peer_runtime::ApplicationBatch<'_>| {
+            applied[group].extend(
+                batch
+                    .iter()
+                    .filter(|entry| !entry.payload.is_empty())
+                    .map(|entry| entry.payload.to_vec()),
+            );
+            Ok(batch.len())
+        };
+        if shared {
+            DurablePeer::process_ready_group_into(
+                peers,
+                coordinator,
+                |group, _, batch| apply(group as usize - 1, batch),
+                |_, _, _, _, _| panic!("unexpected checkpoint restore"),
+                results,
+            )
+            .unwrap();
+        } else {
+            results.extend(
+                peers
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(group, peer)| peer.process_ready_batch(|batch| apply(group, batch))),
+            );
+        }
+        results
+            .drain(..)
+            .enumerate()
+            .flat_map(|(group, result)| {
+                result
+                    .unwrap()
+                    .into_iter()
+                    .map(move |packet| (packet.to, group, packet.bytes))
+            })
+            .collect()
+    }
+
+    fn pump_direct_group_round(
+        node: u64,
+        root: &Path,
+        connections: &mut [Option<TcpStream>],
+        mut packets: Vec<(u64, usize, Vec<u8>)>,
+        mut deliver_local: impl FnMut(Vec<(usize, Vec<u8>)>) -> Vec<(u64, usize, Vec<u8>)>,
+    ) -> ReplicationTraffic {
+        let remote_quorum = (connections.len() - 1).div_ceil(2);
+        let mut traffic = ReplicationTraffic::default();
+        for _ in 0..32 {
+            if packets.is_empty() {
+                return traffic;
+            }
+            let mut by_voter = (0..connections.len())
+                .map(|_| Vec::new())
+                .collect::<Vec<_>>();
+            for (to, group, bytes) in packets.drain(..) {
+                if to != node {
+                    traffic.packets += 1;
+                    traffic.encoded_bytes += bytes.len();
+                }
+                by_voter[to as usize - 1].push((group, bytes));
+            }
+            let local = std::mem::take(&mut by_voter[node as usize - 1]);
+            if !local.is_empty() {
+                packets.extend(deliver_local(local));
+            }
+            std::thread::scope(|scope| {
+                let (send, receive) = mpsc::channel();
+                let mut destinations = 0;
+                for (slot, (connection, incoming)) in
+                    connections.iter_mut().zip(by_voter).enumerate()
+                {
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    destinations += 1;
+                    let sender = send.clone();
+                    scope.spawn(move || {
+                        let stream = connection
+                            .get_or_insert_with(|| connect(&voter_address(root, slot as u64 + 1)));
+                        let reply = exchange_group_step(stream, incoming);
+                        sender.send(reply.packets).unwrap();
+                    });
+                }
+                drop(send);
+
+                // Apply local responses as soon as a quorum of remote replies
+                // arrives. Forward remaining traffic after that batch.
+                let quorum = remote_quorum.min(destinations);
+                let mut local = Vec::new();
+                for (index, received) in receive.into_iter().enumerate() {
+                    for (to, group, bytes) in received {
+                        if to == node {
+                            traffic.packets += 1;
+                            traffic.encoded_bytes += bytes.len();
+                            local.push((group, bytes));
+                        } else {
+                            packets.push((to, group, bytes));
+                        }
+                    }
+                    if index + 1 == quorum && !local.is_empty() {
+                        packets.extend(deliver_local(std::mem::take(&mut local)));
+                    }
+                }
+                if !local.is_empty() {
+                    packets.extend(deliver_local(local));
+                }
+            });
+        }
+        panic!("direct group exchange did not settle");
     }
 
     fn durable_quorum_writes() -> bool {
@@ -2101,19 +2241,26 @@ mod shared_processes {
         let mut allocations = PeerAllocations::default();
         let mut shared = true;
         let mut ready_nanos = 0;
+        let mut direct_connections = (0..count).map(|_| None).collect::<Vec<_>>();
         for connection in listener.incoming() {
             let mut stream = connection.unwrap();
             configure_stream(&stream);
             while let Some(frame) = receive_frame(&mut stream) {
                 use prost::Message as _;
-                let binary = matches!(frame.first(), Some(&GROUP_PROPOSE | &GROUP_STEP));
+                let binary = matches!(
+                    frame.first(),
+                    Some(&GROUP_PROPOSE | &GROUP_DIRECT_PROPOSE | &GROUP_STEP)
+                );
                 let request = match frame.first() {
-                    Some(&GROUP_PROPOSE) => {
+                    Some(&GROUP_PROPOSE | &GROUP_DIRECT_PROPOSE) => {
                         let entries = DirectGroup::decode(&frame[1..]).unwrap().entries;
                         let entries: [Vec<u8>; 2] = entries.try_into().unwrap();
-                        GroupRequest::Propose(
-                            entries.map(|entry| (!entry.is_empty()).then_some(entry)),
-                        )
+                        let entries = entries.map(|entry| (!entry.is_empty()).then_some(entry));
+                        if frame[0] == GROUP_DIRECT_PROPOSE {
+                            GroupRequest::DirectPropose(entries)
+                        } else {
+                            GroupRequest::Propose(entries)
+                        }
                     }
                     Some(&GROUP_STEP) => {
                         let frame = GroupFrame::decode(&frame[1..]).unwrap();
@@ -2131,6 +2278,15 @@ mod shared_processes {
                     continue;
                 }
                 let inspect = matches!(&request, GroupRequest::Inspect);
+                let direct_target = match &request {
+                    GroupRequest::DirectPropose(payloads) => {
+                        Some(std::array::from_fn::<_, 2, _>(|group| {
+                            applied[group].len() + usize::from(payloads[group].is_some())
+                        }))
+                    }
+                    _ => None,
+                };
+                let proposal_started = direct_target.map(|_| Instant::now());
                 let before = ALLOCATIONS.get();
                 match request {
                     GroupRequest::UseIndependent => shared = false,
@@ -2149,7 +2305,7 @@ mod shared_processes {
                             peer.tick().unwrap();
                         }
                     }
-                    GroupRequest::Propose(payloads) => {
+                    GroupRequest::Propose(payloads) | GroupRequest::DirectPropose(payloads) => {
                         for (peer, payload) in peers
                             .iter_mut()
                             .zip(payloads)
@@ -2171,46 +2327,62 @@ mod shared_processes {
                         }
                     }
                     GroupRequest::Inspect => {}
+                    GroupRequest::CloseDirectConnections => {
+                        direct_connections
+                            .iter_mut()
+                            .for_each(|connection| *connection = None);
+                    }
                     GroupRequest::ProcessAllocations(_) => unreachable!(),
                 }
-                let mut apply =
-                    |group: usize, batch: matrixraft::peer_runtime::ApplicationBatch<'_>| {
-                        applied[group].extend(
-                            batch
-                                .iter()
-                                .filter(|entry| !entry.payload.is_empty())
-                                .map(|entry| entry.payload.to_vec()),
-                        );
-                        Ok(batch.len())
-                    };
                 let ready_started = Instant::now();
-                if shared {
-                    DurablePeer::process_ready_group_into(
-                        &mut peers,
-                        &coordinator,
-                        |group, _, batch| apply(group as usize - 1, batch),
-                        |_, _, _, _, _| panic!("unexpected checkpoint restore"),
-                        &mut results,
-                    )
-                    .unwrap();
-                } else {
-                    results.extend(peers.iter_mut().enumerate().map(|(group, peer)| {
-                        peer.process_ready_batch(|batch| apply(group, batch))
-                    }));
-                }
+                let mut packets = collect_group_ready(
+                    &mut peers,
+                    &coordinator,
+                    shared,
+                    &mut applied,
+                    &mut results,
+                );
                 if !inspect {
                     ready_nanos += ready_started.elapsed().as_nanos() as u64;
                 }
-                let packets = results
-                    .drain(..)
-                    .enumerate()
-                    .flat_map(|(group, result)| {
-                        result
-                            .unwrap()
-                            .into_iter()
-                            .map(move |packet| (packet.to, group, packet.bytes))
-                    })
-                    .collect();
+                let proposal_ready_nanos =
+                    proposal_started.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                let direct = direct_target.map(|target| {
+                    let mut committed = false;
+                    let traffic = pump_direct_group_round(
+                        node,
+                        root,
+                        &mut direct_connections,
+                        std::mem::take(&mut packets),
+                        |incoming| {
+                            for (group, bytes) in incoming {
+                                peers[group].step(&bytes).unwrap();
+                            }
+                            let started = Instant::now();
+                            let packets = collect_group_ready(
+                                &mut peers,
+                                &coordinator,
+                                shared,
+                                &mut applied,
+                                &mut results,
+                            );
+                            ready_nanos += started.elapsed().as_nanos() as u64;
+                            if !committed
+                                && (0..2).all(|group| applied[group].len() == target[group])
+                            {
+                                send_frame(&mut stream, Some(GROUP_COMMITTED), &[]);
+                                committed = true;
+                            }
+                            packets
+                        },
+                    );
+                    assert!(committed, "direct group round must commit before replying");
+                    DirectGroupReply {
+                        packets: traffic.packets,
+                        bytes: traffic.encoded_bytes,
+                        proposal_ready_nanos,
+                    }
+                });
                 if !inspect {
                     let after = ALLOCATIONS.get();
                     allocations.calls += after.calls - before.calls;
@@ -2238,6 +2410,7 @@ mod shared_processes {
                         .sum(),
                     allocations,
                     ready_nanos,
+                    direct,
                     leaders: std::array::from_fn(|group| peers[group].is_leader()),
                 };
                 if binary {
@@ -2257,14 +2430,21 @@ mod shared_processes {
     fn shared_wal_batches_two_tcp_quorums_and_recovers_after_process_restart() {
         for count in [3, 5] {
             for payload_bytes in [64, 4096] {
-                let independent = run_tcp_quorums(count, payload_bytes, 16, false, Some(1));
-                let shared = run_tcp_quorums(count, payload_bytes, 16, true, Some(1));
+                let independent = run_tcp_quorums(count, payload_bytes, 16, false, Some(1), false);
+                let shared = run_tcp_quorums(count, payload_bytes, 16, true, Some(1), false);
                 assert_eq!(
                     shared, independent,
                     "batching changed WAL growth or traffic with {count} voters and {payload_bytes}-byte writes",
                 );
             }
         }
+    }
+
+    #[test]
+    fn direct_two_group_writes_recover_after_restart() {
+        let independent = run_tcp_quorums(3, 64, 4, false, Some(2), true);
+        let shared = run_tcp_quorums(3, 64, 4, true, Some(2), true);
+        assert_eq!(shared, independent);
     }
 
     #[test]
@@ -2306,6 +2486,7 @@ mod shared_processes {
             rounds,
             shared,
             secondary_every,
+            std::env::var_os("MATRIXRAFT_BENCH_DIRECT_GROUP_ROUNDS").is_some(),
         );
     }
 
@@ -2315,6 +2496,7 @@ mod shared_processes {
         rounds: u8,
         shared: bool,
         secondary_every: Option<u8>,
+        direct: bool,
     ) -> (u64, usize, usize) {
         let sparse = secondary_every.is_none();
         let root = tempfile::tempdir().unwrap();
@@ -2462,6 +2644,11 @@ mod shared_processes {
                 let _: PeerAllocations = voter.exchange(GroupRequest::ProcessAllocations(true));
             }
         }
+        if direct {
+            for voter in voters.iter().skip(1) {
+                voter.connection.borrow_mut().take();
+            }
+        }
         report_benchmark_boundary("workload", "start");
         for round in 0..rounds {
             let paired = secondary_every.is_some_and(|interval| (round + 1) % interval == 0);
@@ -2476,22 +2663,52 @@ mod shared_processes {
                 group.extend(payload.iter().cloned());
             }
             let started = Instant::now();
-            let proposed: GroupReply =
-                exchange_group_packets(&voters[0], GroupRequest::Propose(payloads));
-            proposal_latencies.push(started.elapsed());
-            assert_eq!(proposed.applied_counts, expected_counts);
-            assert_eq!(
-                proposed.barriers - before[0].barriers,
-                leader_barrier_budget + append_barriers,
-            );
-            apply_target.set(Some((
-                std::array::from_fn(|group| expected[group].len()),
-                started,
-            )));
-            let exchange = pump(&mut voters, proposed.packets, None);
-            let leader_apply = apply_observed
-                .take()
-                .expect("leader must apply the entire round");
+            let (leader_apply, exchange) = if direct {
+                let (leader_apply, reply) = voters[0].with_connection(|stream| {
+                    send_frame(stream, Some(GROUP_DIRECT_PROPOSE), &group_entries(payloads));
+                    let committed =
+                        receive_frame(stream).expect("group voter closed before applying");
+                    assert_eq!(committed, [GROUP_COMMITTED]);
+                    (started.elapsed(), receive_group_reply(stream))
+                });
+                assert_eq!(
+                    reply.applied_counts,
+                    std::array::from_fn(|group| expected[group].len())
+                );
+                assert_eq!(
+                    reply.barriers - before[0].barriers,
+                    leader_barrier_budget + barriers_per_append * append_barriers
+                );
+                assert!(reply.packets.is_empty());
+                let direct = reply.direct.expect("missing direct round measurements");
+                proposal_latencies.push(Duration::from_nanos(direct.proposal_ready_nanos));
+                (
+                    leader_apply,
+                    ReplicationTraffic {
+                        packets: direct.packets,
+                        encoded_bytes: direct.bytes,
+                    },
+                )
+            } else {
+                let proposed = exchange_group_packets(&voters[0], GroupRequest::Propose(payloads));
+                proposal_latencies.push(started.elapsed());
+                assert_eq!(proposed.applied_counts, expected_counts);
+                assert_eq!(
+                    proposed.barriers - before[0].barriers,
+                    leader_barrier_budget + append_barriers
+                );
+                apply_target.set(Some((
+                    std::array::from_fn(|group| expected[group].len()),
+                    started,
+                )));
+                let exchange = pump(&mut voters, proposed.packets, None);
+                (
+                    apply_observed
+                        .take()
+                        .expect("leader must apply the entire round"),
+                    exchange,
+                )
+            };
             leader_apply_latencies.push(leader_apply);
             leader_apply_by_shape[usize::from(paired)].push(leader_apply);
             leader_barrier_budget += barriers_per_append * append_barriers;
@@ -2500,6 +2717,9 @@ mod shared_processes {
             traffic.encoded_bytes += exchange.encoded_bytes;
         }
         report_benchmark_boundary("workload", "end");
+        if direct {
+            let _: GroupReply = voters[0].exchange(GroupRequest::CloseDirectConnections);
+        }
         if process_allocations {
             let mut total = PeerAllocations::default();
             for voter in &voters {
@@ -2541,10 +2761,10 @@ mod shared_processes {
         let submitted = (rounds as usize + paired_rounds) * payload_bytes;
         let mode = if shared { "shared" } else { "independent" };
         println!(
-            "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
+            "tcp_groups=2 mode={mode} direct={direct} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands} quorum_first={quorum_first} router_leader_apply_p50_us={} router_leader_apply_p99_us={}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands} quorum_first={} router_leader_apply_p50_us={} router_leader_apply_p99_us={}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
@@ -2554,6 +2774,7 @@ mod shared_processes {
             latencies[(latencies.len() - 1) / 2].as_micros(),
             latencies.last().unwrap().as_micros(),
             latencies[(latencies.len() * 99).div_ceil(100) - 1].as_micros(),
+            quorum_first || direct,
             leader_apply_latencies[(leader_apply_latencies.len() - 1) / 2].as_micros(),
             leader_apply_latencies[(leader_apply_latencies.len() * 99).div_ceil(100) - 1].as_micros(),
         );
