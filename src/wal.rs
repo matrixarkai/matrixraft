@@ -526,7 +526,7 @@ where
             break;
         }
         fold_owned_wal_entries_step(&mut folded_entries, record);
-        out.push(whole_from_folded(record, &folded_entries));
+        out.push(whole_from_entries(record, folded_entries.clone()));
     }
     out
 }
@@ -564,22 +564,33 @@ pub(crate) fn fold_wal_entry_references<'a>(
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
-        if record.entries_are_delta {
-            extend_wal_entries_from_delta(folded, record, |entry| entry);
-        } else {
-            folded.clear();
-            folded.extend(&record.entries);
-        }
+        fold_borrowed_wal_entries_step(folded, record);
+    }
+}
+
+fn fold_borrowed_wal_entries_step<'a>(folded: &mut Vec<&'a LogEntry>, record: &'a WalRecord) {
+    if record.entries_are_delta {
+        extend_wal_entries_from_delta(folded, record, |entry| entry);
+    } else {
+        folded.clear();
+        folded.extend(&record.entries);
     }
 }
 
 /// The whole-log record a stored record folds to, given the entries folded up
 /// to and including it.
-fn whole_from_folded(record: &WalRecord, folded: &[LogEntry]) -> WalRecord {
-    let mut whole = record.clone();
-    whole.entries.clear();
-    whole.entries.extend_from_slice(folded);
-    whole.entries_are_delta = false;
+fn whole_from_entries(record: &WalRecord, entries: Vec<LogEntry>) -> WalRecord {
+    let mut whole = WalRecord {
+        group_id: record.group_id,
+        node_id: record.node_id,
+        hard_state: record.hard_state.clone(),
+        membership: record.membership.clone(),
+        entries,
+        entries_are_delta: false,
+        installed_snapshot: record.installed_snapshot.clone(),
+        apply_snapshot_fence: record.apply_snapshot_fence.clone(),
+        checksum: String::new(),
+    };
     whole.checksum = matrixraft_wal_checksum(&whole);
     whole
 }
@@ -634,16 +645,16 @@ where
 /// This is a plain fold, unlike [`matrixraft_recover_from_wal_records`], which
 /// also filters by hard-state and fence validity and picks by committed index.
 pub fn matrixraft_fold_wal_latest_record(stored: &[WalRecord]) -> Option<WalRecord> {
-    let mut folded: Vec<LogEntry> = Vec::new();
+    let mut folded = Vec::new();
     let mut last: Option<&WalRecord> = None;
     for record in stored {
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
-        fold_owned_wal_entries_step(&mut folded, record);
+        fold_borrowed_wal_entries_step(&mut folded, record);
         last = Some(record);
     }
-    last.map(|record| whole_from_folded(record, &folded))
+    last.map(|record| whole_from_entries(record, folded.into_iter().cloned().collect()))
 }
 
 /// What recovery needs from a WAL: how many records survived, and the one
@@ -692,16 +703,16 @@ pub(crate) fn recover_from_wal_record_iter<'a>(
     candidates.sort_by(|left, right| right.cmp(left));
 
     for (_, position) in candidates {
-        let mut folded: Vec<LogEntry> = Vec::new();
+        let mut folded = Vec::new();
         let mut records = stored.clone();
         for record in records.by_ref().take(position) {
-            fold_owned_wal_entries_step(&mut folded, record);
+            fold_borrowed_wal_entries_step(&mut folded, record);
         }
         let Some(record) = records.next() else {
             continue;
         };
-        fold_owned_wal_entries_step(&mut folded, record);
-        let whole = whole_from_folded(record, &folded);
+        fold_borrowed_wal_entries_step(&mut folded, record);
+        let whole = whole_from_entries(record, folded.into_iter().cloned().collect());
         if matrixraft_validate_hard_state_persistence(&whole).is_ok()
             && matrixraft_validate_apply_snapshot_fence(&whole).is_ok()
         {
