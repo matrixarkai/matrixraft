@@ -104,6 +104,7 @@ const SNAPSHOT_FRAGMENT_BYTES: usize = 1024 * 1024;
 const WAL_LIMIT: u64 = 512 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"MRPW";
 const COMMIT_WATERMARK_MAGIC: &[u8; 8] = b"MRPC0001";
+const SHORT_COMMIT_WATERMARK_MAGIC: &[u8; 4] = b"MRPD";
 /// Frame magic of a journal laid out for zero-filled preallocation. Its frames end in one
 /// `FRAME_END` byte after the payload, which is what lets recovery tell a write that was cut short
 /// from a record that was damaged after it was acknowledged. A reader that does not know this magic
@@ -185,6 +186,9 @@ pub struct PeerTuning {
     /// Store commit-only advances in compact frames in ordinary WALs.
     /// Readers must support compact watermarks before this is enabled.
     pub compact_commit_watermarks: bool,
+    /// With compact watermarks enabled, write a shorter frame for 32-bit indexes.
+    /// Enable after all readers support the short frame format.
+    pub short_commit_watermarks: bool,
     /// Optional bounded waiting window for out-of-order follower appends.
     /// None retains immediate core processing and rejection of missing prefixes.
     pub append_reorder: Option<AppendReorderTuning>,
@@ -228,6 +232,7 @@ impl Default for PeerTuning {
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
             compact_commit_watermarks: false,
+            short_commit_watermarks: false,
             append_reorder: None,
             max_inflight_apply_tasks: None,
             startup_election_delay: None,
@@ -927,18 +932,35 @@ fn encode_commit_watermark(commit: u64, group: u64, node: u64, offset: u64) -> [
     frame
 }
 
+fn encode_short_commit_watermark(commit: u32, group: u64, node: u64, offset: u64) -> [u8; 16] {
+    let mut frame = [0; 16];
+    frame[..4].copy_from_slice(SHORT_COMMIT_WATERMARK_MAGIC);
+    frame[4..8].copy_from_slice(&commit.to_be_bytes());
+    let checksum = watermark_checksum(&frame[..8], group, node, offset);
+    frame[8..].copy_from_slice(&checksum.to_be_bytes());
+    frame
+}
+
 fn decode_commit_watermark(
-    frame: &[u8; 24],
+    frame: &[u8],
     group: u64,
     node: u64,
     offset: u64,
 ) -> Result<u64, RaftError> {
-    let commit = u64::from_be_bytes(frame[8..16].try_into().unwrap());
-    let checksum = u64::from_be_bytes(frame[16..].try_into().unwrap());
+    let (commit, checksum_at) = match frame.len() {
+        16 if &frame[..4] == SHORT_COMMIT_WATERMARK_MAGIC => (
+            u64::from(u32::from_be_bytes(frame[4..8].try_into().unwrap())),
+            8,
+        ),
+        24 if &frame[..8] == COMMIT_WATERMARK_MAGIC => {
+            (u64::from_be_bytes(frame[8..16].try_into().unwrap()), 16)
+        }
+        _ => return Err(storage_error("invalid peer WAL commit watermark")),
+    };
+    let checksum = u64::from_be_bytes(frame[checksum_at..].try_into().unwrap());
     if offset == 0
         || commit == 0
-        || &frame[..8] != COMMIT_WATERMARK_MAGIC
-        || checksum != watermark_checksum(&frame[..16], group, node, offset)
+        || checksum != watermark_checksum(&frame[..checksum_at], group, node, offset)
     {
         return Err(storage_error("invalid peer WAL commit watermark"));
     }
@@ -1783,28 +1805,36 @@ impl Journal {
         let mut identity_seen = false;
         while offset < length {
             let remaining = length - offset;
-            if remaining < 24 {
+            let mut header = [0; 24];
+            let read = remaining.min(header.len() as u64) as usize;
+            file.read_exact(&mut header[..read])
+                .map_err(storage_error)?;
+            let short = !chain && read >= 16 && &header[..4] == SHORT_COMMIT_WATERMARK_MAGIC;
+            if read < header.len() && !short {
                 if offset == 0 {
                     return Err(storage_error("incomplete initial peer WAL record"));
                 }
-                let mut tail = vec![0; remaining as usize];
-                file.read_exact(&mut tail).map_err(storage_error)?;
+                let tail = &header[..read];
                 let prefix = tail.len().min(4);
                 let zeros = chain && tail.iter().all(|byte| *byte == 0);
                 let compact_prefix = tail.len().min(COMMIT_WATERMARK_MAGIC.len());
-                let compact =
-                    !chain && tail[..compact_prefix] == COMMIT_WATERMARK_MAGIC[..compact_prefix];
+                let compact = !chain
+                    && (tail[..compact_prefix] == COMMIT_WATERMARK_MAGIC[..compact_prefix]
+                        || tail[..prefix] == SHORT_COMMIT_WATERMARK_MAGIC[..prefix]);
                 if !zeros && !compact && tail[..prefix] != expected_magic[..prefix] {
                     return Err(storage_error("damaged peer WAL tail"));
                 }
                 break;
             }
-            let mut header = [0; 24];
-            file.read_exact(&mut header).map_err(storage_error)?;
-            if !chain && header[..4] == COMMIT_WATERMARK_MAGIC[..4] {
+            if !chain && (short || header[..4] == COMMIT_WATERMARK_MAGIC[..4]) {
                 assembly.finish()?;
-                let commit =
-                    decode_commit_watermark(&header, options.group_id, options.node_id, offset)?;
+                let size = if short { 16 } else { 24 };
+                let commit = decode_commit_watermark(
+                    &header[..size],
+                    options.group_id,
+                    options.node_id,
+                    offset,
+                )?;
                 let mut hard_state = store.initial_state().map_err(storage_error)?.hard_state;
                 if commit <= hard_state.commit
                     || commit > store.last_index().map_err(storage_error)?
@@ -1813,7 +1843,10 @@ impl Journal {
                 }
                 hard_state.commit = commit;
                 store.wl().set_hardstate(hard_state);
-                offset += header.len() as u64;
+                offset += size as u64;
+                if read > size {
+                    file.seek(SeekFrom::Start(offset)).map_err(storage_error)?;
+                }
                 store.refresh_cache(options, offset, false)?;
                 continue;
             }
@@ -2471,8 +2504,18 @@ impl Journal {
         commit: u64,
         group: u64,
         node: u64,
+        allow_short: bool,
     ) -> Result<(), RaftError> {
-        let frame = encode_commit_watermark(commit, group, node, self.length);
+        let short;
+        let long;
+        let index = u32::try_from(commit).ok().filter(|_| allow_short);
+        let frame: &[u8] = if let Some(index) = index {
+            short = encode_short_commit_watermark(index, group, node, self.length);
+            &short
+        } else {
+            long = encode_commit_watermark(commit, group, node, self.length);
+            &long
+        };
         let size = frame.len() as u64;
         if self.length.saturating_add(size) > WAL_LIMIT {
             return Err(storage_error(
@@ -2480,7 +2523,7 @@ impl Journal {
             ));
         }
         self.reserve(size)?;
-        self.file.write_all(&frame).map_err(storage_error)?;
+        self.file.write_all(frame).map_err(storage_error)?;
         self.length += size;
         self.records = self.records.saturating_add(1);
         Ok(())
@@ -2947,6 +2990,7 @@ pub type EarlyPacketSink = Box<dyn FnMut(Vec<PeerPacket>) -> Result<(), RaftErro
 /// One actual Raft peer. Remote votes and append acknowledgments enter only via `step`.
 pub struct DurablePeer {
     compact_commit_watermarks: bool,
+    short_commit_watermarks: bool,
     early_sink: Option<EarlyPacketSink>,
     early_voters: Option<BTreeSet<u64>>,
     receive_metadata: Vec<u8>,
@@ -3296,6 +3340,7 @@ impl DurablePeer {
             .map_or_else(BTreeSet::new, |roles| roles.witnesses.clone());
         let mut peer = Self {
             compact_commit_watermarks: tuning.compact_commit_watermarks,
+            short_commit_watermarks: tuning.short_commit_watermarks,
             pending_apply: config.applied,
             command_commit_synced: commit,
             application_fetch_bytes: tuning.application_read_budget(),
@@ -5453,8 +5498,12 @@ impl DurablePeer {
                 && !self.journal.chain
                 && state.commit > previous.commit
         }) {
-            self.journal
-                .append_compact_watermark(state.commit, record.group, record.node)?;
+            self.journal.append_compact_watermark(
+                state.commit,
+                record.group,
+                record.node,
+                self.short_commit_watermarks,
+            )?;
             None
         } else if commit_only {
             self.journal.append_unsynced(&record)?;
@@ -9003,38 +9052,89 @@ mod tests {
         drop(peer);
 
         let original = std::fs::read(&options.wal_path).unwrap();
-        let frame = encode_commit_watermark(
+        let long = encode_commit_watermark(
             index,
             options.group_id,
             options.node_id,
             original.len() as u64,
         );
-
-        for stop in 0..frame.len() {
-            std::fs::write(&options.wal_path, [&original[..], &frame[..stop]].concat()).unwrap();
-            let peer = DurablePeer::open(options.clone()).unwrap();
-            assert_eq!(peer.store.initial_state().unwrap().hard_state, previous);
-        }
-        let complete = [&original[..], &frame[..]].concat();
-        std::fs::write(&options.wal_path, &complete).unwrap();
-        let peer = DurablePeer::open(options.clone()).unwrap();
-        let hard_state = peer.store.initial_state().unwrap().hard_state;
-        assert_eq!(hard_state.commit, index);
-        assert_eq!(
-            (hard_state.term, hard_state.vote),
-            (previous.term, previous.vote)
+        let short = encode_short_commit_watermark(
+            u32::try_from(index).unwrap(),
+            options.group_id,
+            options.node_id,
+            original.len() as u64,
         );
-        let mut reader = peer.capture_log_reader().unwrap();
-        reader.verify().unwrap();
-        assert_eq!(reader.entries(index, index + 1, None).unwrap(), [entry]);
-        assert!(reader.scrub_step(0, u64::MAX).unwrap().done);
-        drop(reader);
-        drop(peer);
+        for (allow_short, frame) in [(false, long.as_slice()), (true, short.as_slice())] {
+            std::fs::write(&options.wal_path, &original).unwrap();
+            let mut peer = DurablePeer::open(options.clone()).unwrap();
+            peer.journal
+                .append_compact_watermark(index, options.group_id, options.node_id, allow_short)
+                .unwrap();
+            drop(peer);
+            let complete = std::fs::read(&options.wal_path).unwrap();
+            assert_eq!(&complete[original.len()..], frame);
+            for stop in 0..frame.len() {
+                std::fs::write(&options.wal_path, [&original[..], &frame[..stop]].concat())
+                    .unwrap();
+                let peer = DurablePeer::open(options.clone()).unwrap();
+                assert_eq!(peer.store.initial_state().unwrap().hard_state, previous);
+            }
+            std::fs::write(&options.wal_path, &complete).unwrap();
+            let mut peer = DurablePeer::open(options.clone()).unwrap();
+            let hard_state = peer.store.initial_state().unwrap().hard_state;
+            assert_eq!(hard_state.commit, index);
+            assert_eq!(
+                (hard_state.term, hard_state.vote),
+                (previous.term, previous.vote)
+            );
+            let next = Entry {
+                index: index + 1,
+                ..entry.clone()
+            };
+            peer.journal
+                .append(&batch(&options, None, std::slice::from_ref(&next)))
+                .unwrap();
+            peer.journal
+                .append_compact_watermark(
+                    next.index,
+                    options.group_id,
+                    options.node_id,
+                    allow_short,
+                )
+                .unwrap();
+            drop(peer);
+            let peer = DurablePeer::open(options.clone()).unwrap();
+            let mut reader = peer.capture_log_reader().unwrap();
+            reader.verify().unwrap();
+            assert_eq!(
+                reader.entries(index, index + 2, None).unwrap(),
+                [entry.clone(), next],
+            );
+            assert!(reader.scrub_step(0, u64::MAX).unwrap().done);
+            drop(reader);
+            drop(peer);
 
-        let mut damaged = complete;
-        *damaged.last_mut().unwrap() ^= 1;
-        std::fs::write(&options.wal_path, damaged).unwrap();
-        assert!(DurablePeer::open(options).is_err());
+            let mut damaged = complete;
+            *damaged.last_mut().unwrap() ^= 1;
+            std::fs::write(&options.wal_path, damaged).unwrap();
+            assert!(DurablePeer::open(options.clone()).is_err());
+        }
+        std::fs::write(&options.wal_path, &original).unwrap();
+        let mut peer = DurablePeer::open(options.clone()).unwrap();
+        let high = u64::from(u32::MAX) + 1;
+        peer.journal
+            .append_compact_watermark(high, options.group_id, options.node_id, true)
+            .unwrap();
+        let written = std::fs::read(&options.wal_path).unwrap();
+        assert_eq!(
+            &written[original.len()..],
+            &encode_commit_watermark(
+                high,
+                options.group_id,
+                options.node_id,
+                original.len() as u64
+            ),
+        );
     }
 
     #[test]
