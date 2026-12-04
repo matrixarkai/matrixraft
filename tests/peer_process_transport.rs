@@ -2047,6 +2047,16 @@ mod shared_processes {
     #[test]
     #[ignore = "run explicitly to measure one five-voter two-quorum configuration"]
     fn five_voter_shared_quorum_measurements() {
+        measure_shared_quorums(5);
+    }
+
+    #[test]
+    #[ignore = "run explicitly to measure one nine-voter two-quorum configuration"]
+    fn nine_voter_shared_quorum_measurements() {
+        measure_shared_quorums(9);
+    }
+
+    fn measure_shared_quorums(count: u64) {
         let shared = std::env::var_os("MATRIXRAFT_BENCH_INDEPENDENT_QUORUM_WALS").is_none();
         let sparse = std::env::var_os("MATRIXRAFT_BENCH_SPARSE_QUORUM_WRITES").is_some();
         let rounds = std::env::var("MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS").map_or(16, |value| {
@@ -2056,7 +2066,7 @@ mod shared_processes {
                 .filter(|rounds| (1..=128).contains(rounds))
                 .expect("MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS must be between 1 and 128")
         });
-        run_tcp_quorums(5, 4096, rounds, shared, sparse);
+        run_tcp_quorums(count, 4096, rounds, shared, sparse);
     }
 
     fn run_tcp_quorums(
