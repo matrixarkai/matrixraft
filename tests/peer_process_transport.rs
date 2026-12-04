@@ -4112,6 +4112,24 @@ fn five_voter_leader_transfer_measurements() {
     for voter in start() {
         assert_application_history(&voter, &expected);
     }
+    if std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_SAMPLES").is_some() {
+        let timed_transfer_nanos: Vec<_> = transfers
+            .iter()
+            .map(|(elapsed, ..)| u64::try_from(elapsed.as_nanos()).unwrap())
+            .collect();
+        println!(
+            "transfer_samples={}",
+            serde_json::json!({
+                "node_count": 5,
+                "payload_bytes": payload_bytes,
+                "timed_transfers": timed_transfer_nanos.len(),
+                "seed_writes_per_transfer": 8,
+                "probe_writes_per_transfer": 1,
+                "verified_writes_per_voter": expected.len(),
+                "timed_transfer_nanos": timed_transfer_nanos,
+            }),
+        );
+    }
     transfers.sort_unstable_by_key(|(total, ..)| *total);
     let (total, exchange, turnover, write_us, observed) =
         transfers[(transfers.len() * 99).div_ceil(100) - 1];
