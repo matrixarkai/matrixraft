@@ -3525,11 +3525,23 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     expected.extend(tail.iter().cloned());
     let measure_rejoin =
         remote_allocations && std::env::var_os("MATRIXRAFT_PROCESS_TEST_ALLOC_ON_REOPEN").is_some();
+    let warm_rejoin = std::env::var_os("MATRIXRAFT_BENCH_WARM_SNAPSHOT_TARGET").is_some();
+    assert!(!warm_rejoin || checkpoint);
     let catch_up = |voters: &mut [Voter], state: &Path| {
+        if warm_rejoin {
+            voters[leader].request(Request::SuppressDirectVoter(Some(1)));
+            voters[0] = Voter::start(state, 1, count);
+            let stale = voters[0].request(Request::Inspect);
+            assert!(stale.applied.len() < checkpoint_writes);
+            assert_eq!(stale.snapshot_restores.unwrap().restores, 0);
+        }
         let mut catchup_before = Vec::new();
         if measure_rejoin {
-            catchup_before.push(PeerAllocations::default());
-            for voter in &voters[1..] {
+            let first = usize::from(!warm_rejoin);
+            if first != 0 {
+                catchup_before.push(PeerAllocations::default());
+            }
+            for voter in &voters[first..] {
                 let sample = voter
                     .request(Request::StopProcessAllocations)
                     .allocations
@@ -3538,13 +3550,18 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                 voter.request(Request::StartProcessAllocations);
             }
         }
-        if checkpoint {
+        if checkpoint && !warm_rejoin {
             voters[leader].request(Request::SuppressDirectVoter(None));
         }
         report_benchmark_boundary("snapshot", "start");
         let rejoin_started = Instant::now();
-        voters[0] = Voter::start(state, 1, count);
-        report_benchmark_boundary("snapshot", "voter_started");
+        if warm_rejoin {
+            report_benchmark_boundary("snapshot", "voter_ready");
+            voters[leader].request(Request::SuppressDirectVoter(None));
+        } else {
+            voters[0] = Voter::start(state, 1, count);
+            report_benchmark_boundary("snapshot", "voter_started");
+        }
         let tick_interval = Duration::from_millis(tick_ms);
         let mut catchup_traffic = ReplicationTraffic::default();
         let caught_up = (1..=30).any(|tick| {
