@@ -2109,6 +2109,8 @@ mod shared_processes {
         };
         let start = || (1..=count).map(start_voter).collect::<Vec<_>>();
         let parallel = std::env::var_os("MATRIXRAFT_BENCH_PARALLEL_QUORUM_DELIVERY").is_some();
+        let quorum_first =
+            parallel && std::env::var_os("MATRIXRAFT_BENCH_QUORUM_FIRST_DELIVERY").is_some();
         let apply_target = std::cell::Cell::new(None::<([usize; 2], Instant)>);
         let apply_observed = std::cell::Cell::new(None);
         let observe_apply = |reply: &GroupReply, received: Instant| {
@@ -2135,6 +2137,50 @@ mod shared_processes {
                     traffic.packets += 1;
                     traffic.encoded_bytes += packet.len();
                     incoming[to as usize - 1].push((group, packet));
+                }
+                if quorum_first
+                    && apply_target.get().is_some()
+                    && incoming[0].is_empty()
+                    && incoming[1..].iter().all(|packets| !packets.is_empty())
+                {
+                    let (leader, followers) = voters.split_first_mut().unwrap();
+                    // The leader counts itself. Forward the first possible
+                    // quorum while the remaining deliveries are still running.
+                    let quorum = followers.len().div_ceil(2);
+                    std::thread::scope(|scope| {
+                        let (tx, rx) = mpsc::channel();
+                        for (follower, input) in
+                            followers.iter_mut().zip(incoming.into_iter().skip(1))
+                        {
+                            let tx = tx.clone();
+                            scope.spawn(move || {
+                                let reply: GroupReply =
+                                    follower.exchange(GroupRequest::Step(input));
+                                tx.send(reply.packets).unwrap();
+                            });
+                        }
+                        drop(tx);
+                        let mut leader_input = Vec::new();
+                        for received in rx.iter().take(quorum) {
+                            for (to, group, bytes) in received {
+                                if to == 1 {
+                                    traffic.packets += 1;
+                                    traffic.encoded_bytes += bytes.len();
+                                    leader_input.push((group, bytes));
+                                } else {
+                                    packets.push((to, group, bytes));
+                                }
+                            }
+                        }
+                        if !leader_input.is_empty() {
+                            let reply: GroupReply =
+                                leader.exchange(GroupRequest::Step(leader_input));
+                            observe_apply(&reply, Instant::now());
+                            packets.extend(reply.packets);
+                        }
+                        packets.extend(rx.into_iter().flatten());
+                    });
+                    continue;
                 }
                 let deliveries = voters
                     .iter_mut()
@@ -2250,7 +2296,7 @@ mod shared_processes {
             "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands} router_leader_apply_p50_us={} router_leader_apply_p99_us={}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands} quorum_first={quorum_first} router_leader_apply_p50_us={} router_leader_apply_p99_us={}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
