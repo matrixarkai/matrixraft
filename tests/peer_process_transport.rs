@@ -3565,6 +3565,9 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             || (checkpoint
                 && std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some())
     );
+    let drain_after_restore =
+        std::env::var_os("MATRIXRAFT_BENCH_DRAIN_RETAINED_CHECKPOINT_REPLIES").is_some();
+    assert!(!drain_after_restore || (reuse_checkpoint_connections && !tail.is_empty()));
     let catch_up = |voters: &mut [Voter], state: &Path| {
         if warm_rejoin {
             voters[leader].request(Request::SuppressDirectVoter(Some(1)));
@@ -3621,7 +3624,26 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             };
             catchup_traffic.packets += delivered.packets;
             catchup_traffic.encoded_bytes += delivered.encoded_bytes;
-            voters[0].request(Request::AppliedCount).applied_count == Some(expected.len())
+            let next_tick = deadline + tick_interval;
+            loop {
+                let applied = voters[0].request(Request::AppliedCount).applied_count;
+                if applied == Some(expected.len()) {
+                    return true;
+                }
+                if !drain_after_restore || Instant::now() >= next_tick {
+                    return false;
+                }
+                if applied == Some(checkpoint_writes) {
+                    // The restored follower can now deliver its completion
+                    // reply and the leader can dispatch the retained suffix.
+                    for voter in [&voters[0], &voters[leader]] {
+                        let delivered = voter.direct_control(BINARY_DRAIN_DIRECT_REPLIES);
+                        catchup_traffic.packets += delivered.packets;
+                        catchup_traffic.encoded_bytes += delivered.encoded_bytes;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         });
         assert!(caught_up, "the restarted voter must catch up");
         let catchup_us = rejoin_started.elapsed().as_micros();
