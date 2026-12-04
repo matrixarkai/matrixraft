@@ -2034,8 +2034,8 @@ mod shared_processes {
     fn shared_wal_batches_two_tcp_quorums_and_recovers_after_process_restart() {
         for count in [3, 5] {
             for payload_bytes in [64, 4096] {
-                let independent = run_tcp_quorums(count, payload_bytes, 16, false, false);
-                let shared = run_tcp_quorums(count, payload_bytes, 16, true, false);
+                let independent = run_tcp_quorums(count, payload_bytes, 16, false, Some(1));
+                let shared = run_tcp_quorums(count, payload_bytes, 16, true, Some(1));
                 assert_eq!(
                     shared, independent,
                     "batching changed WAL growth or traffic with {count} voters and {payload_bytes}-byte writes",
@@ -2066,7 +2066,18 @@ mod shared_processes {
                 .filter(|rounds| (1..=128).contains(rounds))
                 .expect("MATRIXRAFT_BENCH_SHARED_QUORUM_ROUNDS must be between 1 and 128")
         });
-        run_tcp_quorums(count, 4096, rounds, shared, sparse);
+        let secondary_every = if sparse {
+            None
+        } else {
+            Some(std::env::var("MATRIXRAFT_BENCH_SECONDARY_QUORUM_EVERY").map_or(1, |value| {
+                value
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|interval| (1..=rounds).contains(interval))
+                    .expect("MATRIXRAFT_BENCH_SECONDARY_QUORUM_EVERY must be between 1 and the number of rounds")
+            }))
+        };
+        run_tcp_quorums(count, 4096, rounds, shared, secondary_every);
     }
 
     fn run_tcp_quorums(
@@ -2074,8 +2085,9 @@ mod shared_processes {
         payload_bytes: usize,
         rounds: u8,
         shared: bool,
-        sparse: bool,
+        secondary_every: Option<u8>,
     ) -> (u64, usize, usize) {
+        let sparse = secondary_every.is_none();
         let root = tempfile::tempdir().unwrap();
         let start_voter = |id| {
             let voter = Voter::start_child(
@@ -2147,11 +2159,15 @@ mod shared_processes {
         let mut latencies = Vec::new();
         let mut proposal_latencies = Vec::new();
         let mut traffic = ReplicationTraffic::default();
-        let append_barriers = if shared || sparse { 1 } else { 2 };
+        let mut leader_barrier_budget = 0;
+        let mut paired_rounds = 0;
         for round in 0..rounds {
+            let paired = secondary_every.is_some_and(|interval| (round + 1) % interval == 0);
+            paired_rounds += usize::from(paired);
+            let append_barriers = 1 + u64::from(paired && !shared);
             let payloads = [
                 Some(vec![round; payload_bytes]),
-                (!sparse).then(|| vec![round + rounds; payload_bytes]),
+                paired.then(|| vec![round + rounds; payload_bytes]),
             ];
             let expected_counts = std::array::from_fn(|group| expected[group].len());
             for (group, payload) in expected.iter_mut().zip(&payloads) {
@@ -2163,9 +2179,10 @@ mod shared_processes {
             assert_eq!(proposed.applied_counts, expected_counts);
             assert_eq!(
                 proposed.barriers - before[0].barriers,
-                (u64::from(round) * 2 + 1) * append_barriers,
+                leader_barrier_budget + append_barriers,
             );
             let exchange = pump(&mut voters, proposed.packets, None);
+            leader_barrier_budget += 2 * append_barriers;
             latencies.push(started.elapsed());
             traffic.packets += exchange.packets;
             traffic.encoded_bytes += exchange.encoded_bytes;
@@ -2189,16 +2206,17 @@ mod shared_processes {
             allocations.requested_bytes +=
                 reply.allocations.requested_bytes - initial.allocations.requested_bytes;
         }
-        assert_eq!(leader_barriers, 2 * u64::from(rounds) * append_barriers);
+        assert_eq!(leader_barriers, leader_barrier_budget);
+        assert_eq!(total_barriers, count * leader_barrier_budget);
         latencies.sort_unstable();
         proposal_latencies.sort_unstable();
-        let submitted = rounds as usize * if sparse { 1 } else { 2 } * payload_bytes;
+        let submitted = (rounds as usize + paired_rounds) * payload_bytes;
         let mode = if shared { "shared" } else { "independent" };
         println!(
             "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
