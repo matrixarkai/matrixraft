@@ -3475,73 +3475,74 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     }
     let measure_rejoin =
         remote_allocations && std::env::var_os("MATRIXRAFT_PROCESS_TEST_ALLOC_ON_REOPEN").is_some();
-    let mut catchup_before = Vec::new();
-    if measure_rejoin {
-        catchup_before.push(PeerAllocations::default());
-        for voter in &voters[1..] {
-            let sample = voter
-                .request(Request::StopProcessAllocations)
-                .allocations
-                .unwrap();
-            catchup_before.push(sample);
-            voter.request(Request::StartProcessAllocations);
-        }
-    }
-    if checkpoint {
-        voters[leader].request(Request::SuppressDirectVoter(None));
-    }
-    report_benchmark_boundary("snapshot", "start");
-    let rejoin_started = Instant::now();
-    voters[0] = start(1);
-    let tick_interval = Duration::from_millis(tick_ms);
-    let mut catchup_traffic = ReplicationTraffic::default();
-    let caught_up = (1..=30).any(|tick| {
-        let deadline = rejoin_started + tick_interval * tick;
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        let delivered = if checkpoint {
-            for (index, voter) in voters.iter().enumerate() {
-                if index != leader {
-                    voter.connection.borrow_mut().take();
-                }
+    let catch_up = |voters: &mut [Voter], state: &Path| {
+        let mut catchup_before = Vec::new();
+        if measure_rejoin {
+            catchup_before.push(PeerAllocations::default());
+            for voter in &voters[1..] {
+                let sample = voter
+                    .request(Request::StopProcessAllocations)
+                    .allocations
+                    .unwrap();
+                catchup_before.push(sample);
+                voter.request(Request::StartProcessAllocations);
             }
-            let delivered = voters[leader].direct_tick();
-            voters[leader].request(Request::CloseDirectPeers);
-            delivered
-        } else {
-            deliver(&voters, voters[leader].request(Request::Tick).packets)
-        };
-        catchup_traffic.packets += delivered.packets;
-        catchup_traffic.encoded_bytes += delivered.encoded_bytes;
-        voters[0].request(Request::AppliedCount).applied_count == Some(expected.len())
-    });
-    assert!(caught_up, "the restarted voter must catch up");
-    let catchup_us = rejoin_started.elapsed().as_micros();
-    report_benchmark_boundary("snapshot", "end");
-    if measure_rejoin {
-        let mut growth = PeerAllocations::default();
-        for (voter, baseline) in voters.iter().zip(catchup_before) {
-            let sample = voter
-                .request(Request::StopProcessAllocations)
-                .allocations
-                .unwrap();
-            growth.calls += sample.calls - baseline.calls;
-            growth.requested_bytes += sample.requested_bytes - baseline.requested_bytes;
         }
-        assert!(growth.calls > 0);
+        if checkpoint {
+            voters[leader].request(Request::SuppressDirectVoter(None));
+        }
+        report_benchmark_boundary("snapshot", "start");
+        let rejoin_started = Instant::now();
+        voters[0] = Voter::start(state, 1, count);
+        let tick_interval = Duration::from_millis(tick_ms);
+        let mut catchup_traffic = ReplicationTraffic::default();
+        let caught_up = (1..=30).any(|tick| {
+            let deadline = rejoin_started + tick_interval * tick;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            let delivered = if checkpoint {
+                for (index, voter) in voters.iter().enumerate() {
+                    if index != leader {
+                        voter.connection.borrow_mut().take();
+                    }
+                }
+                let delivered = voters[leader].direct_tick();
+                voters[leader].request(Request::CloseDirectPeers);
+                delivered
+            } else {
+                deliver(voters, voters[leader].request(Request::Tick).packets)
+            };
+            catchup_traffic.packets += delivered.packets;
+            catchup_traffic.encoded_bytes += delivered.encoded_bytes;
+            voters[0].request(Request::AppliedCount).applied_count == Some(expected.len())
+        });
+        assert!(caught_up, "the restarted voter must catch up");
+        let catchup_us = rejoin_started.elapsed().as_micros();
+        report_benchmark_boundary("snapshot", "end");
+        if measure_rejoin {
+            let mut growth = PeerAllocations::default();
+            for (voter, baseline) in voters.iter().zip(catchup_before) {
+                let sample = voter
+                    .request(Request::StopProcessAllocations)
+                    .allocations
+                    .unwrap();
+                growth.calls += sample.calls - baseline.calls;
+                growth.requested_bytes += sample.requested_bytes - baseline.requested_bytes;
+            }
+            assert!(growth.calls > 0);
+            println!(
+                "catchup_allocation_calls={} catchup_allocation_requested_bytes={}",
+                growth.calls, growth.requested_bytes,
+            );
+        }
+        let recovered = voters[0].request(Request::Inspect);
+        assert_eq!(recovered.applied, expected);
+        let restored = recovered.snapshot_restores.unwrap();
+        assert_eq!(restored.restores, usize::from(checkpoint));
+        if checkpoint {
+            assert_eq!(restored.writes, checkpoint_writes);
+        }
+        println!("rejoin_snapshot_restores={}", restored.restores);
         println!(
-            "catchup_allocation_calls={} catchup_allocation_requested_bytes={}",
-            growth.calls, growth.requested_bytes,
-        );
-    }
-    let recovered = voters[0].request(Request::Inspect);
-    assert_eq!(recovered.applied, expected);
-    let restored = recovered.snapshot_restores.unwrap();
-    assert_eq!(restored.restores, usize::from(checkpoint));
-    if checkpoint {
-        assert_eq!(restored.writes, checkpoint_writes);
-    }
-    println!("rejoin_snapshot_restores={}", restored.restores);
-    println!(
         "rejoin_checkpoint_writes={} retained_tail_writes={} file_backed_checkpoint={file_backed}",
         restored.writes,
         if checkpoint {
@@ -3550,18 +3551,67 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             0
         },
     );
-    println!(
-        "observed_catchup_us={catchup_us} applied_writes={}",
-        expected.len()
-    );
-    println!(
-        "catchup_raft_packets={} catchup_raft_bytes={} submitted_payload_bytes={}",
-        catchup_traffic.packets,
-        catchup_traffic.encoded_bytes,
-        expected.iter().map(Vec::len).sum::<usize>(),
-    );
+        println!(
+            "observed_catchup_us={catchup_us} applied_writes={}",
+            expected.len()
+        );
+        println!(
+            "catchup_raft_packets={} catchup_raft_bytes={} submitted_payload_bytes={}",
+            catchup_traffic.packets,
+            catchup_traffic.encoded_bytes,
+            expected.iter().map(Vec::len).sum::<usize>(),
+        );
+    };
+    let trials = std::env::var("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS").map_or(1, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|trials| (1..=128).contains(trials))
+            .expect("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS must be between 1 and 128")
+    });
+    let mut trial_state = None;
+    if trials == 1 {
+        catch_up(&mut voters, root.path());
+    } else {
+        assert!(cfg!(target_os = "linux") && file_backed && retained_tail_writes == 0);
+        let compress = std::env::var_os("MATRIXRAFT_BENCH_COMPRESSED_CHECKPOINT").is_some();
+        for trial in 1..=trials {
+            for voter in &mut voters {
+                voter.stop();
+            }
+            let state = tempfile::tempdir().unwrap();
+            let copy = Command::new("cp")
+                .args(["-a", "--sparse=always"])
+                .arg(root.path().join("."))
+                .arg(state.path())
+                .status()
+                .unwrap();
+            assert!(copy.success(), "copying the stopped cluster state failed");
+            for (index, voter) in voters.iter_mut().enumerate().skip(1) {
+                *voter = Voter::start(state.path(), index as u64 + 1, count);
+            }
+            deliver_excluding(
+                &voters,
+                voters[leader].request(Request::Campaign).packets,
+                Some(1),
+            );
+            voters[leader].request(Request::CreateCheckpoint {
+                compress,
+                file_backed,
+            });
+            println!("stream_install_trial={trial}");
+            catch_up(&mut voters, state.path());
+            trial_state = Some(state);
+        }
+        println!("stream_install_trials_completed={trials}");
+    }
+    let recovery_state = trial_state
+        .as_ref()
+        .map_or(root.path(), |state| state.path());
     drop(voters);
-    let voters: Vec<_> = (1..=count).map(start).collect();
+    let voters: Vec<_> = (1..=count)
+        .map(|id| Voter::start(recovery_state, id, count))
+        .collect();
     deliver(&voters, voters[leader].request(Request::Campaign).packets);
     for (index, voter) in voters.iter().enumerate() {
         assert_eq!(
