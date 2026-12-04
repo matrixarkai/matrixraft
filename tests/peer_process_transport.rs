@@ -260,6 +260,11 @@ fn send<T: Serialize>(stream: &mut TcpStream, value: &T) {
     send_frame(stream, None, &bytes);
 }
 fn send_frame(stream: &mut TcpStream, tag: Option<u8>, payload: &[u8]) {
+    write_frame(stream, tag, payload)
+        .unwrap_or_else(|error| panic!("TCP frame write failed: {error}"));
+}
+
+fn write_frame(stream: &mut TcpStream, tag: Option<u8>, payload: &[u8]) -> std::io::Result<()> {
     let length = usize::from(tag.is_some()) + payload.len();
     assert!(length <= 8 * 1024 * 1024);
     let mut header = [0; 5];
@@ -272,12 +277,13 @@ fn send_frame(stream: &mut TcpStream, tag: Option<u8>, payload: &[u8]) {
     let mut remaining = &mut slices[..if payload.is_empty() { 1 } else { 2 }];
     while !remaining.is_empty() {
         match stream.write_vectored(remaining) {
-            Ok(0) => panic!("TCP write stopped inside a frame"),
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(bytes) => IoSlice::advance_slices(&mut remaining, bytes),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => panic!("TCP frame write failed: {error}"),
+            Err(error) => return Err(error),
         }
     }
+    Ok(())
 }
 fn receive<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> T {
     receive_next(stream).expect("voter closed its connection before replying")
@@ -290,16 +296,17 @@ fn receive_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
     receive_frame_into(stream, &mut bytes).then_some(bytes)
 }
 
+fn read_frame_into(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut size = [0; 4];
+    stream.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    assert!(size <= 8 * 1024 * 1024);
+    bytes.resize(size, 0);
+    stream.read_exact(bytes)
+}
+
 fn receive_frame_into(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> bool {
-    let mut read = || -> std::io::Result<()> {
-        let mut size = [0; 4];
-        stream.read_exact(&mut size)?;
-        let size = u32::from_be_bytes(size) as usize;
-        assert!(size <= 8 * 1024 * 1024);
-        bytes.resize(size, 0);
-        stream.read_exact(bytes)
-    };
-    match read() {
+    match read_frame_into(stream, bytes) {
         Ok(()) => true,
         Err(error)
             if matches!(
@@ -372,8 +379,18 @@ fn connect(address: &str) -> TcpStream {
 }
 
 fn exchange_binary(stream: &mut TcpStream, tag: u8, bytes: &[u8]) -> PacketReply {
-    send_frame(stream, Some(tag), bytes);
-    receive_binary_reply(stream)
+    try_exchange_binary(stream, tag, bytes).expect("voter binary exchange")
+}
+
+fn try_exchange_binary(
+    stream: &mut TcpStream,
+    tag: u8,
+    bytes: &[u8],
+) -> std::io::Result<PacketReply> {
+    write_frame(stream, Some(tag), bytes)?;
+    let mut reply = Vec::new();
+    read_frame_into(stream, &mut reply)?;
+    Ok(prost::Message::decode(reply.as_slice()).unwrap())
 }
 
 fn receive_binary_reply(stream: &mut TcpStream) -> PacketReply {
@@ -720,6 +737,9 @@ fn peer_transport_child() {
         None
     };
     let mut delivered_learner_fragment = false;
+    let mut report_checkpoint_tcp_failure = learner_bootstrap
+        && id == 1
+        && std::env::var_os("MATRIXRAFT_BENCH_REPORT_LEARNER_TCP_FAILURE").is_some();
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
@@ -1221,7 +1241,28 @@ fn peer_transport_child() {
                         let stream = outbound
                             .entry(to)
                             .or_insert_with(|| connect(&voter_address(root, to)));
-                        let reply = exchange_binary(stream, BINARY_STEP, &bytes);
+                        let reply = match try_exchange_binary(stream, BINARY_STEP, &bytes) {
+                            Ok(reply) => reply,
+                            Err(error)
+                                if report_checkpoint_tcp_failure
+                                    && to == count
+                                    && bytes.starts_with(&[8, 6]) =>
+                            {
+                                outbound.remove(&to);
+                                report_checkpoint_tcp_failure = false;
+                                peer.report_unreachable(to).unwrap();
+                                let retry =
+                                    collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+                                assert!(retry.iter().any(|(target, packet)| {
+                                    *target == to && *packet == bytes
+                                }));
+                                std::fs::write(root.join("reported-checkpoint-tcp-failure"), error.to_string())
+                                    .unwrap();
+                                queue.extend(retry);
+                                continue;
+                            }
+                            Err(error) => panic!("binary exchange with voter {to} failed: {error}"),
+                        };
                         if drop_fragment.is_some_and(|(_, after_prefix)| after_prefix)
                             && to == count
                             && bytes.starts_with(&[8, 6])
@@ -3634,6 +3675,11 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
                 "catch-up resent a complete checkpoint fragment"
             );
         }
+    }
+    if std::env::var_os("MATRIXRAFT_BENCH_REPORT_LEARNER_TCP_FAILURE").is_some() {
+        let failure = std::fs::read_to_string(root.path().join("reported-checkpoint-tcp-failure"))
+            .expect("snapshot socket failure must be reported");
+        println!("learner_reported_tcp_failure={failure}");
     }
     let finished = Instant::now();
     let promotion_us = finished.duration_since(started).as_micros();
