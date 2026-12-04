@@ -2109,6 +2109,16 @@ mod shared_processes {
         };
         let start = || (1..=count).map(start_voter).collect::<Vec<_>>();
         let parallel = std::env::var_os("MATRIXRAFT_BENCH_PARALLEL_QUORUM_DELIVERY").is_some();
+        let apply_target = std::cell::Cell::new(None::<([usize; 2], Instant)>);
+        let apply_observed = std::cell::Cell::new(None);
+        let observe_apply = |reply: &GroupReply, received: Instant| {
+            if let Some((counts, started)) = apply_target.get() {
+                if reply.leaders == [true; 2] && reply.applied_counts == counts {
+                    apply_observed.set(Some(received.duration_since(started)));
+                    apply_target.set(None);
+                }
+            }
+        };
         let pump = |voters: &mut [Voter],
                     mut packets: Vec<(u64, usize, Vec<u8>)>,
                     unavailable: Option<u64>| {
@@ -2135,17 +2145,22 @@ mod shared_processes {
                         let sends: Vec<_> = deliveries
                             .map(|(voter, incoming)| {
                                 scope.spawn(move || {
-                                    voter.exchange::<GroupReply>(GroupRequest::Step(incoming))
+                                    let reply =
+                                        voter.exchange::<GroupReply>(GroupRequest::Step(incoming));
+                                    (reply, Instant::now())
                                 })
                             })
                             .collect();
                         for send in sends {
-                            packets.extend(send.join().unwrap().packets);
+                            let (reply, received) = send.join().unwrap();
+                            observe_apply(&reply, received);
+                            packets.extend(reply.packets);
                         }
                     });
                 } else {
                     for (voter, incoming) in deliveries {
                         let result: GroupReply = voter.exchange(GroupRequest::Step(incoming));
+                        observe_apply(&result, Instant::now());
                         packets.extend(result.packets);
                     }
                 }
@@ -2162,6 +2177,7 @@ mod shared_processes {
         let mut expected: [Vec<Vec<u8>>; 2] = Default::default();
         let mut latencies = Vec::new();
         let mut proposal_latencies = Vec::new();
+        let mut leader_apply_latencies = Vec::new();
         let mut traffic = ReplicationTraffic::default();
         let durable_commands = durable_quorum_writes();
         let barriers_per_append = 1 + u64::from(durable_commands);
@@ -2188,7 +2204,16 @@ mod shared_processes {
                 proposed.barriers - before[0].barriers,
                 leader_barrier_budget + append_barriers,
             );
+            apply_target.set(Some((
+                std::array::from_fn(|group| expected[group].len()),
+                started,
+            )));
             let exchange = pump(&mut voters, proposed.packets, None);
+            leader_apply_latencies.push(
+                apply_observed
+                    .take()
+                    .expect("leader must apply the entire round"),
+            );
             leader_barrier_budget += barriers_per_append * append_barriers;
             latencies.push(started.elapsed());
             traffic.packets += exchange.packets;
@@ -2218,13 +2243,14 @@ mod shared_processes {
         assert_eq!(total_barriers, count * leader_barrier_budget);
         latencies.sort_unstable();
         proposal_latencies.sort_unstable();
+        leader_apply_latencies.sort_unstable();
         let submitted = (rounds as usize + paired_rounds) * payload_bytes;
         let mode = if shared { "shared" } else { "independent" };
         println!(
             "tcp_groups=2 mode={mode} sparse={sparse} parallel={parallel} voters={count} rounds={rounds} payload_bytes={payload_bytes} submitted_bytes={submitted} \
              leader_barriers={leader_barriers} total_barriers={total_barriers} \
              wal_bytes={wal_bytes} raft_packets={} raft_bytes={} allocation_calls={} \
-             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands}",
+             requested_allocation_bytes={} voter_ready_total_us={} router_proposal_p50_us={} router_round_p50_us={} router_round_max_us={} router_round_p99_us={} paired_rounds={paired_rounds} durable_commands={durable_commands} router_leader_apply_p50_us={} router_leader_apply_p99_us={}",
             traffic.packets,
             traffic.encoded_bytes,
             allocations.calls,
@@ -2234,6 +2260,8 @@ mod shared_processes {
             latencies[(latencies.len() - 1) / 2].as_micros(),
             latencies.last().unwrap().as_micros(),
             latencies[(latencies.len() * 99).div_ceil(100) - 1].as_micros(),
+            leader_apply_latencies[(leader_apply_latencies.len() - 1) / 2].as_micros(),
+            leader_apply_latencies[(leader_apply_latencies.len() * 99).div_ceil(100) - 1].as_micros(),
         );
         drop(voters);
         let mut recovered = start();
