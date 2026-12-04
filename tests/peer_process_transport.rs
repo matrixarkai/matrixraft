@@ -3101,6 +3101,11 @@ fn run_durable_batch(
     for voter in &recovered {
         assert_application_history(voter, &expected);
     }
+    println!(
+        "restart_verified_writes={} restart_verified_voters={}",
+        expected.len(),
+        recovered.len()
+    );
     if let Some((acknowledged_at, apply_times)) = apply_times {
         println!(
             "follower_apply_times={}",
