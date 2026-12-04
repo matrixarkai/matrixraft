@@ -818,7 +818,9 @@ fn durable_batch_recovers_entries_across_a_segment_roll() {
     options.max_records_per_segment = 2;
     let mut wal = PersistentRaftWal::open(options.clone()).expect("open");
     let batch: Vec<_> = (1..=3).map(|index| growing_wal_record(index, 3)).collect();
-    let reports = wal.append_batch(batch.clone()).expect("append across segments");
+    let reports = wal
+        .append_batch(batch.clone())
+        .expect("append across segments");
     assert!(reports[2].segment_rolled);
     drop(wal);
 
