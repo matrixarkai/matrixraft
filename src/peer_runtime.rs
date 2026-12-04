@@ -4439,13 +4439,10 @@ impl DurablePeer {
                     // sending the heartbeat for the newest token.
                     let mut message = Message::default();
                     message.set_msg_type(MessageType::MsgReadIndex);
-                    message.set_entries(
-                        vec![Entry {
-                            data: context.into(),
-                            ..Entry::default()
-                        }]
-                        .into(),
-                    );
+                    message.set_entries(vec![Entry {
+                        data: context,
+                        ..Entry::default()
+                    }]);
                     let raft = &mut self.raw.raft;
                     let committed = raft.raft_log.committed;
                     let local = raft.id;
