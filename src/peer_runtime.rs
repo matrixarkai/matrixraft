@@ -1309,8 +1309,10 @@ fn install_local(
     batch: &WalBatch,
     snapshot: Arc<Snapshot>,
     captured: Option<Arc<checkpoint_file::Blob>>,
+    entries: &[Entry],
+    hard_state: HardState,
 ) -> Result<(), RaftError> {
-    install_from(
+    install_decoded_with_scratch(
         store,
         batch,
         captured.map_or_else(
@@ -1325,6 +1327,8 @@ fn install_local(
         ),
         Some(snapshot),
         false,
+        entries,
+        Some(hard_state),
         &mut Vec::new(),
     )
 }
@@ -4324,7 +4328,8 @@ impl DurablePeer {
                 &promotion_policy,
             )
             .and_then(|()| {
-                let mut record = batch(&self.options, Some(&hs), &suffix);
+                let mut record = batch(&self.options, None, &[]);
+                record.durable_commands = suffix.iter().any(commands::is_command);
                 record.version = 2;
                 record.snapshot = snapshot_wire;
                 record.promotion_policy = promotion_policy.clone();
@@ -4332,7 +4337,7 @@ impl DurablePeer {
                     record.version = 4;
                     record.payload_manifest = payload.manifest.encode_to_vec();
                 }
-                install_local(&self.store, &record, snapshot, payload.clone())?;
+                install_local(&self.store, &record, snapshot, payload.clone(), &suffix, hs)?;
                 self.store.wl().set_conf_state(current_configuration);
                 self.store
                     .refresh_cache(&self.options, self.journal.length, true)?;
