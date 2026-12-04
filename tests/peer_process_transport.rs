@@ -411,6 +411,74 @@ fn gzip_checkpoint(bytes: &[u8], args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
+struct CheckpointEntries<'a> {
+    entries: std::slice::Iter<'a, Vec<u8>>,
+    header: [u8; 11],
+    header_remaining: std::ops::Range<usize>,
+    payload: &'a [u8],
+}
+
+impl<'a> CheckpointEntries<'a> {
+    fn new(entries: &'a [Vec<u8>]) -> Self {
+        Self {
+            entries: entries.iter(),
+            header: [0; 11],
+            header_remaining: 0..0,
+            payload: &[],
+        }
+    }
+}
+
+impl Read for CheckpointEntries<'_> {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        if self.header_remaining.is_empty() && self.payload.is_empty() {
+            let Some(entry) = self.entries.next() else {
+                return Ok(0);
+            };
+            self.header[0] = 0x0a;
+            prost::encode_length_delimiter(entry.len(), &mut &mut self.header[1..]).unwrap();
+            self.header_remaining = 0..1 + prost::length_delimiter_len(entry.len());
+            self.payload = entry;
+        }
+        let header_bytes = (&self.header[self.header_remaining.clone()]).read(output)?;
+        self.header_remaining.start += header_bytes;
+        let payload_bytes = self.payload.read(&mut output[header_bytes..])?;
+        Ok(header_bytes + payload_bytes)
+    }
+}
+
+#[test]
+fn checkpoint_entry_reader_matches_protobuf_encoding() {
+    let snapshot = DirectGroup {
+        entries: vec![
+            vec![],
+            vec![1],
+            vec![2; 127],
+            vec![3; 128],
+            vec![4; 65536],
+            vec![],
+        ],
+    };
+    let expected = prost::Message::encode_to_vec(&snapshot);
+    for width in [1, 7, 65536] {
+        let mut reader = CheckpointEntries::new(&snapshot.entries);
+        let mut actual = Vec::new();
+        let mut buffer = vec![0; width];
+        assert_eq!(reader.read(&mut []).unwrap(), 0);
+        loop {
+            let length = reader.read(&mut buffer).unwrap();
+            if length == 0 {
+                break;
+            }
+            actual.extend_from_slice(&buffer[..length]);
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
 fn restore_uncompressed_entries(reader: &mut dyn Read, length: u64) -> Vec<Vec<u8>> {
     let mut reader = reader.take(length);
     let mut entries = Vec::new();
@@ -1035,21 +1103,30 @@ fn peer_transport_child() {
                     let snapshot = DirectGroup {
                         entries: std::mem::take(&mut applied),
                     };
-                    let mut payload = prost::Message::encode_to_vec(&snapshot);
-                    applied = snapshot.entries;
-                    if compress {
-                        let candidate = gzip_checkpoint(&payload, &["-1", "-n", "-c"]);
-                        if candidate.len() < payload.len() {
-                            payload = candidate;
-                        }
-                    }
-                    checkpoint_bytes = Some(payload.len());
-                    if file_backed {
-                        let mut reader = payload.as_slice();
-                        peer.checkpoint_from_reader(&mut reader, payload.len() as u64)
+                    if file_backed && !compress {
+                        let length = prost::Message::encoded_len(&snapshot);
+                        checkpoint_bytes = Some(length);
+                        let mut reader = CheckpointEntries::new(&snapshot.entries);
+                        peer.checkpoint_from_reader(&mut reader, length as u64)
                             .unwrap();
+                        applied = snapshot.entries;
                     } else {
-                        peer.checkpoint(payload).unwrap();
+                        let mut payload = prost::Message::encode_to_vec(&snapshot);
+                        applied = snapshot.entries;
+                        if compress {
+                            let candidate = gzip_checkpoint(&payload, &["-1", "-n", "-c"]);
+                            if candidate.len() < payload.len() {
+                                payload = candidate;
+                            }
+                        }
+                        checkpoint_bytes = Some(payload.len());
+                        if file_backed {
+                            let mut reader = payload.as_slice();
+                            peer.checkpoint_from_reader(&mut reader, payload.len() as u64)
+                                .unwrap();
+                        } else {
+                            peer.checkpoint(payload).unwrap();
+                        }
                     }
                 }
                 Request::AddAutomaticLearner(id) => {
