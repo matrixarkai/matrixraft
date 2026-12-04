@@ -1066,7 +1066,7 @@ fn peer_transport_child() {
                         .and_then(|_| applied.last())
                         .map_or(&[][..], Vec::as_slice);
                     #[cfg(target_os = "linux")]
-                    let mut buffer = [0; 64];
+                    let mut buffer = [0; READ_BENCHMARK_VALUE.len()];
                     #[cfg(target_os = "linux")]
                     let value = match (&lease_store, value.is_empty()) {
                         (Some(store), false) => store.read(&mut buffer),
@@ -1321,7 +1321,7 @@ fn peer_transport_child() {
                         if http {
                             let value = applied.last().unwrap().as_slice();
                             #[cfg(target_os = "linux")]
-                            let mut buffer = [0; 64];
+                            let mut buffer = [0; READ_BENCHMARK_VALUE.len()];
                             #[cfg(target_os = "linux")]
                             let value = lease_store
                                 .as_ref()
@@ -3768,9 +3768,15 @@ fn independent_tcp_voters_commit_and_recover_after_process_restart() {
 #[test]
 #[ignore = "run explicitly to measure three-voter lease reads"]
 fn three_voter_read_lease_measurements() {
-    use lease_http_fixture::VALUE;
+    let value = lease_http_fixture::value();
 
-    const READS: usize = 512;
+    let reads = std::env::var("MATRIXRAFT_BENCH_READ_SETS").map_or(512, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|&count| count > 0)
+            .expect("MATRIXRAFT_BENCH_READ_SETS must be positive")
+    });
     let sustained = std::env::var_os("MATRIXRAFT_BENCH_SUSTAIN_LEASE_READS").is_some();
     let http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
@@ -3788,7 +3794,7 @@ fn three_voter_read_lease_measurements() {
     deliver(&voters, leader.request(Request::Campaign).packets);
     deliver(
         &voters,
-        leader.request(Request::Propose(VALUE.to_vec())).packets,
+        leader.request(Request::Propose(value.to_vec())).packets,
     );
     let rocksdb = std::env::var_os("MATRIXRAFT_BENCH_LEASE_ROCKSDB_LIB").is_some();
     if rocksdb {
@@ -3816,7 +3822,7 @@ fn three_voter_read_lease_measurements() {
         assert!(read().is_empty());
         let acquisition = Instant::now();
         let traffic = deliver(&voters, leader.request(Request::BeginReadLease).packets);
-        assert_eq!(read(), VALUE);
+        assert_eq!(read(), value);
         (acquisition.elapsed().as_micros(), traffic)
     };
 
@@ -3831,14 +3837,14 @@ fn three_voter_read_lease_measurements() {
             voter.connection.borrow_mut().take();
         }
     }
-    let mut timings = Vec::with_capacity(READS);
+    let mut timings = Vec::with_capacity(reads);
     let mut renewal_pending = false;
     let mut renewal_traffic = ReplicationTraffic::default();
     let mut renewals = 0;
     let mut reads_during_renewal = 0;
     let workload_start = Instant::now();
     report_benchmark_boundary("workload", "start");
-    for index in 0..READS {
+    for index in 0..reads {
         if sustained {
             let scheduled = workload_start + Duration::from_millis(index as u64 * 2);
             std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
@@ -3863,7 +3869,7 @@ fn three_voter_read_lease_measurements() {
         let start = Instant::now();
         let value = read();
         timings.push(start.elapsed());
-        assert_eq!(value, VALUE);
+        assert_eq!(value, lease_http_fixture::value());
     }
     report_benchmark_boundary("workload", "end");
     if fresh {
@@ -3874,8 +3880,20 @@ fn three_voter_read_lease_measurements() {
         leader.request(Request::CloseDirectPeers);
     }
     if sustained && !fresh {
-        assert_eq!(renewals, 4);
-        assert_eq!(reads_during_renewal, 100);
+        assert_eq!(
+            renewals,
+            [125, 225, 325, 425]
+                .into_iter()
+                .filter(|&at| at < reads)
+                .count()
+        );
+        assert_eq!(
+            reads_during_renewal,
+            [100, 200, 300, 400]
+                .into_iter()
+                .map(|at| reads.saturating_sub(at).min(25))
+                .sum::<usize>()
+        );
         println!(
             "lease_renewals={renewals} reads_during_renewal={reads_during_renewal} renewal_packets={} renewal_bytes={}",
             renewal_traffic.packets, renewal_traffic.encoded_bytes,
@@ -3908,9 +3926,9 @@ fn three_voter_read_lease_measurements() {
         "lease_reads"
     };
     println!(
-        "{mode}={READS} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http} voters={count}",
-        timings[(READS - 1) / 2].as_micros(),
-        timings[(READS * 99).div_ceil(100) - 1].as_micros(),
+        "{mode}={reads} read_p50_us={} read_p99_us={} acquisition_us={acquisition_us} grant_packets={} grant_bytes={} wal_growth=0 rocksdb={rocksdb} http={http} voters={count}",
+        timings[(reads - 1) / 2].as_micros(),
+        timings[(reads * 99).div_ceil(100) - 1].as_micros(),
         traffic.packets,
         traffic.encoded_bytes,
     );
@@ -3919,30 +3937,36 @@ fn three_voter_read_lease_measurements() {
 #[test]
 #[ignore = "run explicitly against a seeded HTTP lease endpoint"]
 fn external_lease_http_read_measurements() {
-    const READS: usize = 512;
+    let reads = std::env::var("MATRIXRAFT_BENCH_READ_SETS").map_or(512, |value| {
+        value
+            .parse::<usize>()
+            .ok()
+            .filter(|&count| count > 0)
+            .expect("MATRIXRAFT_BENCH_READ_SETS must be positive")
+    });
     let target = std::env::var("MATRIXRAFT_BENCH_LEASE_HTTP_TARGET").unwrap();
     let mut stream = connect(&target);
     assert_eq!(
         lease_http_fixture::read(&mut stream),
-        lease_http_fixture::VALUE
+        lease_http_fixture::value()
     );
-    let mut timings = Vec::with_capacity(READS);
+    let mut timings = Vec::with_capacity(reads);
     let started = Instant::now();
     report_benchmark_boundary("workload", "start");
-    for index in 0..READS {
+    for index in 0..reads {
         let scheduled = started + Duration::from_millis(index as u64 * 2);
         std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
         let before = Instant::now();
         let value = lease_http_fixture::read(&mut stream);
         timings.push(before.elapsed());
-        assert_eq!(value, lease_http_fixture::VALUE);
+        assert_eq!(value, lease_http_fixture::value());
     }
     report_benchmark_boundary("workload", "end");
     timings.sort_unstable();
     println!(
-        "http_reads={READS} read_p50_us={} read_p99_us={}",
-        timings[(READS - 1) / 2].as_micros(),
-        timings[(READS * 99).div_ceil(100) - 1].as_micros(),
+        "http_reads={reads} read_p50_us={} read_p99_us={}",
+        timings[(reads - 1) / 2].as_micros(),
+        timings[(reads * 99).div_ceil(100) - 1].as_micros(),
     );
 }
 
