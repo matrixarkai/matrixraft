@@ -3253,14 +3253,14 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let tick_ms = election_tick_millis();
     let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
     let mut fill_payload = benchmark_payload_filler(random_payloads);
-    let mut payload = |value| {
-        let mut bytes = vec![0; payload_bytes];
+    let mut payload = |size, value| {
+        let mut bytes = vec![0; size];
         fill_payload(&mut bytes, value);
         bytes
     };
     let mut expected = Vec::with_capacity(seed_writes + 1 + POST_FAILOVER_WRITES);
     for round in 0..seed_writes {
-        let payload = payload(round as u8);
+        let payload = payload(payload_bytes, round as u8);
         deliver(
             &voters,
             voters[0].request(Request::Propose(payload.clone())).packets,
@@ -3286,7 +3286,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let reuse_election = direct_election
         && std::env::var_os("MATRIXRAFT_BENCH_REUSE_ELECTION_CONNECTIONS").is_some();
     let probe_interval = Duration::from_millis(100);
-    let probe = payload(0x5a);
+    let probe = payload(payload_bytes, 0x5a);
     let mut attempts = 0;
     let mut tick_elapsed = Duration::ZERO;
     let mut first_tick_with_packets = None;
@@ -3403,13 +3403,13 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     for start in (0..POST_FAILOVER_WRITES).step_by(batch_size) {
         let end = (start + batch_size).min(POST_FAILOVER_WRITES);
         if end - start == 1 {
-            let entry = payload((start as u8).wrapping_add(1));
+            let entry = payload(payload_bytes, (start as u8).wrapping_add(1));
             let (measurement, _) = voters[leader].direct_write(std::slice::from_ref(&entry), false);
             timings.push(measurement);
             expected.push(entry);
         } else {
             let entries: Vec<_> = (start..end)
-                .map(|round| payload((round as u8).wrapping_add(1)))
+                .map(|round| payload(payload_bytes, (round as u8).wrapping_add(1)))
                 .collect();
             let (measurement, _) = voters[leader].direct_write(&entries, false);
             timings.push(measurement);
@@ -3490,8 +3490,16 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
             .filter(|trials| (1..=128).contains(trials))
             .expect("MATRIXRAFT_BENCH_STREAM_INSTALL_TRIALS must be between 1 and 128")
     });
+    let tail_payload_bytes = std::env::var("MATRIXRAFT_BENCH_CHECKPOINT_TAIL_PAYLOAD_BYTES")
+        .map_or(payload_bytes, |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|size| (1..=4096).contains(size))
+                .expect("MATRIXRAFT_BENCH_CHECKPOINT_TAIL_PAYLOAD_BYTES must be between 1 and 4096")
+        });
     let tail: Vec<_> = (0..retained_tail_writes)
-        .map(|round| payload(0xa0 + round))
+        .map(|round| payload(tail_payload_bytes, 0xa0 + round))
         .collect();
     let append_tail = |voters: &[Voter]| {
         if tail.is_empty() {
@@ -3583,7 +3591,7 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         }
         println!("rejoin_snapshot_restores={}", restored.restores);
         println!(
-        "rejoin_checkpoint_writes={} retained_tail_writes={} file_backed_checkpoint={file_backed}",
+        "rejoin_checkpoint_writes={} retained_tail_writes={} tail_payload_bytes={tail_payload_bytes} file_backed_checkpoint={file_backed}",
         restored.writes,
         if checkpoint {
             expected.len() - checkpoint_writes
