@@ -2230,6 +2230,7 @@ mod shared_processes {
         let mut latencies = Vec::new();
         let mut proposal_latencies = Vec::new();
         let mut leader_apply_latencies = Vec::new();
+        let mut leader_apply_by_shape: [Vec<Duration>; 2] = Default::default();
         let mut traffic = ReplicationTraffic::default();
         let durable_commands = durable_quorum_writes();
         let barriers_per_append = 1 + u64::from(durable_commands);
@@ -2267,11 +2268,11 @@ mod shared_processes {
                 started,
             )));
             let exchange = pump(&mut voters, proposed.packets, None);
-            leader_apply_latencies.push(
-                apply_observed
-                    .take()
-                    .expect("leader must apply the entire round"),
-            );
+            let leader_apply = apply_observed
+                .take()
+                .expect("leader must apply the entire round");
+            leader_apply_latencies.push(leader_apply);
+            leader_apply_by_shape[usize::from(paired)].push(leader_apply);
             leader_barrier_budget += barriers_per_append * append_barriers;
             latencies.push(started.elapsed());
             traffic.packets += exchange.packets;
@@ -2335,6 +2336,19 @@ mod shared_processes {
             leader_apply_latencies[(leader_apply_latencies.len() - 1) / 2].as_micros(),
             leader_apply_latencies[(leader_apply_latencies.len() * 99).div_ceil(100) - 1].as_micros(),
         );
+        for (index, latencies) in leader_apply_by_shape.iter_mut().enumerate() {
+            if latencies.is_empty() {
+                continue;
+            }
+            latencies.sort_unstable();
+            println!(
+                "leader_apply_round_groups={} samples={} p50_us={} p99_us={}",
+                index + 1,
+                latencies.len(),
+                latencies[(latencies.len() - 1) / 2].as_micros(),
+                latencies[(latencies.len() * 99).div_ceil(100) - 1].as_micros(),
+            );
+        }
         drop(voters);
         let mut recovered = start();
         for voter in &recovered {
