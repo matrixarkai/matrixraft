@@ -3527,6 +3527,13 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
         remote_allocations && std::env::var_os("MATRIXRAFT_PROCESS_TEST_ALLOC_ON_REOPEN").is_some();
     let warm_rejoin = std::env::var_os("MATRIXRAFT_BENCH_WARM_SNAPSHOT_TARGET").is_some();
     assert!(!warm_rejoin || checkpoint);
+    let reuse_checkpoint_connections =
+        std::env::var_os("MATRIXRAFT_BENCH_REUSE_CHECKPOINT_CONNECTIONS").is_some();
+    assert!(
+        !reuse_checkpoint_connections
+            || (checkpoint
+                && std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some())
+    );
     let catch_up = |voters: &mut [Voter], state: &Path| {
         if warm_rejoin {
             voters[leader].request(Request::SuppressDirectVoter(Some(1)));
@@ -3574,7 +3581,9 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                     }
                 }
                 let delivered = voters[leader].direct_tick();
-                voters[leader].request(Request::CloseDirectPeers);
+                if !reuse_checkpoint_connections {
+                    voters[leader].request(Request::CloseDirectPeers);
+                }
                 delivered
             } else {
                 deliver(voters, voters[leader].request(Request::Tick).packets)
@@ -3601,6 +3610,9 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
                 "catchup_allocation_calls={} catchup_allocation_requested_bytes={}",
                 growth.calls, growth.requested_bytes,
             );
+        }
+        if reuse_checkpoint_connections {
+            voters[leader].request(Request::CloseDirectPeers);
         }
         let recovered = voters[0].request(Request::Inspect);
         assert_eq!(recovered.applied, expected);
