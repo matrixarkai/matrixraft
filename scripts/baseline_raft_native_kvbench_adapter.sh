@@ -341,7 +341,8 @@ if [[ "$allocation_started" == true ]]; then
   allocation_sample="$("$BASELINE_RAFT_NATIVE_WAL_SCANNER" alloc-stop "$work_dir" "$node_count")" || allocation_sample=""
 fi
 wal_after="$(scan_wal_segments after)" || wal_after=""
-python3 - "$bench_log" "$operation_count" "$kvbench" "$revision" "$build_profile" "$workload" "$node_count" "$payload_size_bytes" "$wal_before" "$wal_after" "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" "${MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS:-}" "$allocation_sample" "$bench_status" <<'PY'
+python3 - "$bench_log" "$operation_count" "$kvbench" "$revision" "$build_profile" "$workload" "$node_count" "$payload_size_bytes" "$wal_before" "$wal_after" "${BASELINE_RAFT_NATIVE_WAL_SCANNER:-}" "${MATRIXRAFT_BENCH_REMOTE_ALLOCATIONS:-}" "$allocation_sample" "$bench_status" "$iterations" "$batch_size" <<'PY'
+from decimal import Decimal
 import json
 import re
 import sys
@@ -349,7 +350,7 @@ import sys
 (
     log_path, operation_count, binary_path, revision, profile, workload,
     node_count, payload_size, wal_before_json, wal_after_json, wal_scanner,
-    remote_allocations, allocation_json, bench_status,
+    remote_allocations, allocation_json, bench_status, iterations, batch_size,
 ) = sys.argv[1:]
 text = open(log_path, "r", encoding="utf-8", errors="replace").read()
 pattern = re.compile(
@@ -361,7 +362,7 @@ pattern = re.compile(
 method = "WRITE"
 matches = [entry for entry in pattern.findall(text) if entry[0] == method]
 completed = sum(int(entry[2]) for entry in matches)
-elapsed = sum(float(entry[1]) for entry in matches)
+duration_micros = sum(int(Decimal(entry[1]) * 1_000_000) for entry in matches)
 blockers = []
 if int(bench_status) != 0:
     blockers.append(f"benchmark:baseline_raft_native_kvbench_exit_status:{bench_status}")
@@ -375,8 +376,10 @@ median = int(matches[0][3] or 0) if len(matches) == 1 else 0
 tail = int(matches[0][4]) if len(matches) == 1 else 0
 if len(matches) == 1 and (median <= 0 or tail < median):
     blockers.append("benchmark:baseline_raft_native_kvbench_percentiles_unavailable")
-if elapsed <= 0:
+if duration_micros <= 0:
     blockers.append("benchmark:baseline_raft_native_kvbench_elapsed_unavailable")
+elif duration_micros < max(completed, tail):
+    blockers.append("benchmark:baseline_raft_native_kvbench_elapsed_too_short")
 def load_segments(raw):
     try:
         segments = json.loads(raw)
@@ -430,11 +433,20 @@ sample = {
     "binary_path": binary_path,
     "git_revision": revision or None,
     "build_profile": profile,
+    "harness_kind": "native_kvbench_partial",
+    "implementation": "baseline_raft",
     "node_count": int(node_count),
+    "group_count": 1,
+    "iterations_per_workload": int(iterations),
+    "batch_size": int(batch_size),
+    "payload_size_bytes": int(payload_size),
+    "timed_iteration_count": completed,
+    "operations_per_timed_iteration": 1,
+    "total_duration_micros": duration_micros,
     "operation_count": completed,
     "p50_latency_micros": median,
     "p99_latency_micros": tail,
-    "throughput_ops_per_sec": completed / elapsed if elapsed > 0 else 0,
+    "throughput_ops_per_sec": completed * 1_000_000 / duration_micros if duration_micros > 0 else 0,
     "wal_segment_growth_bytes": wal_growth,
     "wal_segment_bytes_per_completed_payload_byte": (
         wal_growth / completed_payload_bytes
