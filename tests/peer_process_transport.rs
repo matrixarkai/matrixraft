@@ -3838,6 +3838,16 @@ fn three_voter_read_lease_measurements() {
         }
     }
     let mut timings = Vec::with_capacity(reads);
+    let renewal_interval =
+        std::env::var("MATRIXRAFT_BENCH_LEASE_RENEWAL_INTERVAL").map_or(100, |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&interval| (4..=100).contains(&interval))
+                .expect("MATRIXRAFT_BENCH_LEASE_RENEWAL_INTERVAL must be between 4 and 100")
+        });
+    let renewal_delay = renewal_interval / 4;
+    let renewal_starts = [1, 2, 3, 4].map(|round| round * renewal_interval);
     let mut renewal_pending = false;
     let mut renewal_traffic = ReplicationTraffic::default();
     let mut renewals = 0;
@@ -3848,14 +3858,14 @@ fn three_voter_read_lease_measurements() {
         if sustained {
             let scheduled = workload_start + Duration::from_millis(index as u64 * 2);
             std::thread::sleep(scheduled.saturating_duration_since(Instant::now()));
-            if !fresh && (100..=400).contains(&index) && index % 100 == 0 {
+            if !fresh && renewal_starts.contains(&index) {
                 assert!(leader
                     .request(Request::PrepareLeaseRenewal)
                     .packets
                     .is_empty());
                 renewal_pending = true;
             }
-            if index % 100 == 25 && renewal_pending {
+            if index % renewal_interval == renewal_delay && renewal_pending {
                 let reply = leader.request(Request::DispatchLeaseRenewal);
                 let (packets, bytes) = reply.direct_traffic.unwrap();
                 assert!(reply.packets.is_empty());
@@ -3869,7 +3879,7 @@ fn three_voter_read_lease_measurements() {
         let start = Instant::now();
         let value = read();
         timings.push(start.elapsed());
-        assert_eq!(value, lease_http_fixture::value());
+        assert_eq!(value, lease_http_fixture::value(), "read {index}");
     }
     report_benchmark_boundary("workload", "end");
     if fresh {
@@ -3882,16 +3892,16 @@ fn three_voter_read_lease_measurements() {
     if sustained && !fresh {
         assert_eq!(
             renewals,
-            [125, 225, 325, 425]
+            renewal_starts
                 .into_iter()
-                .filter(|&at| at < reads)
+                .filter(|&at| at + renewal_delay < reads)
                 .count()
         );
         assert_eq!(
             reads_during_renewal,
-            [100, 200, 300, 400]
+            renewal_starts
                 .into_iter()
-                .map(|at| reads.saturating_sub(at).min(25))
+                .map(|at| reads.saturating_sub(at).min(renewal_delay))
                 .sum::<usize>()
         );
         println!(
