@@ -352,6 +352,12 @@ struct Sending {
     locally_deferred: bool,
     probe_ready: bool,
 }
+impl Sending {
+    fn file_send_limit(&self, pipeline: bool) -> usize {
+        let window = if pipeline { 2 } else { 1 };
+        (self.offset + window * SNAPSHOT_FRAGMENT_BYTES).min(self.bytes.len())
+    }
+}
 struct Receiving {
     identity: Fragment,
     file: File,
@@ -852,7 +858,9 @@ impl Stream {
             sending.sent_until = sending.sent_until.max(sending.offset);
             sending.idle = 0;
             sending.ticks = 0;
-            sending.ready = sending.sent_until == sending.offset;
+            let pipeline = self.pipeline_file_fragments && self.send_quota.is_none();
+            sending.ready = !sending.identity.file_backed
+                || sending.sent_until < sending.file_send_limit(pipeline);
             sending.locally_deferred = false;
             sending.probe_ready = true;
         } else if part.offset == 0 && sending.offset != 0 {
@@ -1089,51 +1097,45 @@ impl Stream {
         for range in ranges {
             for (&to, sending) in self.sending.range_mut(range) {
                 if sending.ready {
-                    let end = (sending.offset + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
-                    if !data_sent && Self::reserve(&self.send_quota, end - sending.offset)? {
+                    let (start, limit) = if sending.identity.file_backed {
+                        let pipeline = self.pipeline_file_fragments && self.send_quota.is_none();
+                        (sending.sent_until, sending.file_send_limit(pipeline))
+                    } else {
+                        (
+                            sending.offset,
+                            (sending.offset + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len()),
+                        )
+                    };
+                    if start >= limit {
+                        sending.ready = false;
+                        continue;
+                    }
+                    let size = SNAPSHOT_FRAGMENT_BYTES.min(limit - start);
+                    if !data_sent && Self::reserve(&self.send_quota, size)? {
                         let part = Fragment {
-                            offset: sending.offset as u64,
+                            offset: start as u64,
                             ..sending.identity.clone()
                         };
-                        let size = end - sending.offset;
                         if part.file_backed {
-                            let mut packets = Vec::with_capacity(2);
-                            packets.push(PeerPacket {
-                                to,
-                                bytes: sending.bytes.encode_file_fragment(
-                                    &part,
-                                    group,
-                                    sending.offset,
-                                    size,
-                                    self.packet_reserve,
-                                )?,
-                            });
-                            sending.sent_until = end;
-                            // Keep quota-controlled transfers at one fragment per grant.
-                            // Ordered transports can deliver the second fragment while
-                            // the first acknowledgment is still on its return path.
-                            if self.pipeline_file_fragments
-                                && self.send_quota.is_none()
-                                && end < sending.bytes.len()
-                            {
-                                let next_end =
-                                    (end + SNAPSHOT_FRAGMENT_BYTES).min(sending.bytes.len());
-                                let next = Fragment {
-                                    offset: end as u64,
-                                    ..part
+                            let mut packets = Vec::new();
+                            for offset in (start..limit).step_by(SNAPSHOT_FRAGMENT_BYTES) {
+                                let size = SNAPSHOT_FRAGMENT_BYTES.min(limit - offset);
+                                let part = Fragment {
+                                    offset: offset as u64,
+                                    ..part.clone()
                                 };
                                 packets.push(PeerPacket {
                                     to,
                                     bytes: sending.bytes.encode_file_fragment(
-                                        &next,
+                                        &part,
                                         group,
-                                        end,
-                                        next_end - end,
+                                        offset,
+                                        size,
                                         self.packet_reserve,
                                     )?,
                                 });
-                                sending.sent_until = next_end;
                             }
+                            sending.sent_until = limit;
                             file_packets = Some((parts.len(), packets));
                         } else {
                             parts.push(Fragment {
@@ -2606,6 +2608,10 @@ mod file_tests {
             .identity
             .acknowledgment(SNAPSHOT_FRAGMENT_BYTES as u64);
         assert!(!sender.acknowledge(&first_ack));
+        assert_eq!(
+            offsets(sender.packets(17).unwrap()),
+            vec![2 * SNAPSHOT_FRAGMENT_BYTES as u64]
+        );
         assert!(sender.packets(17).unwrap().is_empty());
         sender.retry_failed_delivery(2);
         assert_eq!(
