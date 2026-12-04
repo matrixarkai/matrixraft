@@ -418,6 +418,8 @@ fn gzip_checkpoint(bytes: &[u8], args: &[&str]) -> Vec<u8> {
     input.rewind().unwrap();
     let output = Command::new("gzip")
         .args(args)
+        // The helper must not reopen or reset the voter's process counter.
+        .env_remove("MATRIXRAFT_ALLOC_FILE")
         .stdin(Stdio::from(input))
         .output()
         .expect("gzip is required for the compressed checkpoint benchmark");
