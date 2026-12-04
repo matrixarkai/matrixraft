@@ -2336,6 +2336,12 @@ artifacts, and fails closed below the production workload floor:
 - payloads must be at least 4096 bytes
 - pass tolerance must be finite and no higher than 10%
 
+For `leader_transfer_under_load`, run eight writes on the current leader before
+each observation and rotate the transfer target through the voters. Measure
+from requesting the transfer through the first successful write on the new
+leader. Count the observation only after verifying that the target applied
+that write.
+
 Use `--node-count 9` for the larger scale run. The script writes both the full
 report and compact summary, then verifies that the two artifacts match, are fresh,
 use release-mode evidence, cover every required workload, and satisfy the
