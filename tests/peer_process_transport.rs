@@ -502,9 +502,32 @@ fn collect_ready(
         .collect()
 }
 
+type ReplicationReply = Result<(usize, PacketReply), (PeerPacket, std::io::Error)>;
+
+fn retry_checkpoint_tcp_failure(
+    peer: &mut DurablePeer,
+    applied: &mut Vec<Vec<u8>>,
+    snapshot_restores: &mut SnapshotRestoreSample,
+    root: &Path,
+    packet: &PeerPacket,
+    error: std::io::Error,
+) -> Vec<(u64, Vec<u8>)> {
+    peer.report_unreachable(packet.to).unwrap();
+    let retry = collect_ready(peer, applied, snapshot_restores);
+    assert!(retry
+        .iter()
+        .any(|(target, bytes)| *target == packet.to && *bytes == packet.bytes));
+    std::fs::write(
+        root.join("reported-checkpoint-tcp-failure"),
+        error.to_string(),
+    )
+    .unwrap();
+    retry
+}
+
 struct EarlyReplication {
     send: BTreeMap<u64, mpsc::Sender<PeerPacket>>,
-    receive: mpsc::Receiver<(usize, PacketReply)>,
+    receive: mpsc::Receiver<ReplicationReply>,
     pending: Arc<AtomicUsize>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -540,7 +563,7 @@ impl EarlyReplication {
                         scope.spawn(|| {
                             for bytes in replies {
                                 let reply = receive_binary_reply(&mut reader);
-                                complete.send((bytes, reply)).unwrap();
+                                complete.send(Ok((bytes, reply))).unwrap();
                             }
                         });
                         for packet in std::iter::once(first).chain(work) {
@@ -555,8 +578,14 @@ impl EarlyReplication {
                 for packet in work {
                     let stream =
                         connection.get_or_insert_with(|| connect(&voter_address(&root, to)));
-                    let reply = exchange_binary(stream, BINARY_STEP, &packet.bytes);
-                    complete.send((packet.bytes.len(), reply)).unwrap();
+                    let outcome = match try_exchange_binary(stream, BINARY_STEP, &packet.bytes) {
+                        Ok(reply) => Ok((packet.bytes.len(), reply)),
+                        Err(error) => {
+                            connection = None;
+                            Err((packet, error))
+                        }
+                    };
+                    complete.send(outcome).unwrap();
                 }
             }));
             send.insert(to, dispatch);
@@ -1193,7 +1222,7 @@ fn peer_transport_child() {
                             && queue.front().is_none_or(|(to, _)| *to != id)
                     }) {
                         // After confirmation, leave bounded work for the next request.
-                        let (bytes, reply) = if ((overlap_replies && acknowledged)
+                        let outcome = if ((overlap_replies && acknowledged)
                             || (http && direct_read && read_quorum_us.is_some()))
                             && worker.pending.load(Ordering::Relaxed) <= count as usize * 4
                         {
@@ -1208,6 +1237,29 @@ fn peer_transport_child() {
                         worker.pending.fetch_sub(1, Ordering::Relaxed);
                         traffic.packets += 1;
                         assert!(traffic.packets <= 10_000, "direct exchange did not settle");
+                        let (bytes, reply) = match outcome {
+                            Ok(delivered) => delivered,
+                            Err((packet, error))
+                                if report_checkpoint_tcp_failure
+                                    && packet.to == count
+                                    && packet.bytes.starts_with(&[8, 6]) =>
+                            {
+                                report_checkpoint_tcp_failure = false;
+                                traffic.encoded_bytes += packet.bytes.len();
+                                queue.extend(retry_checkpoint_tcp_failure(
+                                    &mut peer,
+                                    &mut applied,
+                                    &mut snapshot_restores,
+                                    root,
+                                    &packet,
+                                    error,
+                                ));
+                                continue;
+                            }
+                            Err((packet, error)) => {
+                                panic!("binary exchange with voter {} failed: {error}", packet.to)
+                            }
+                        };
                         traffic.encoded_bytes += bytes;
                         for packet in reply.packets.into_iter().rev() {
                             queue.push_front((packet.destination, packet.bytes));
@@ -1250,15 +1302,14 @@ fn peer_transport_child() {
                             {
                                 outbound.remove(&to);
                                 report_checkpoint_tcp_failure = false;
-                                peer.report_unreachable(to).unwrap();
-                                let retry =
-                                    collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
-                                assert!(retry.iter().any(|(target, packet)| {
-                                    *target == to && *packet == bytes
-                                }));
-                                std::fs::write(root.join("reported-checkpoint-tcp-failure"), error.to_string())
-                                    .unwrap();
-                                queue.extend(retry);
+                                queue.extend(retry_checkpoint_tcp_failure(
+                                    &mut peer,
+                                    &mut applied,
+                                    &mut snapshot_restores,
+                                    root,
+                                    &PeerPacket { to, bytes },
+                                    error,
+                                ));
                                 continue;
                             }
                             Err(error) => panic!("binary exchange with voter {to} failed: {error}"),
