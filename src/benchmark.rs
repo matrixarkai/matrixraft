@@ -3982,38 +3982,84 @@ fn run_rustraft_runtime_workload(
                 .collect();
             let started = clusters.iter_mut().all(|cluster| cluster.start().is_ok());
             let payload = benchmark_payload(options);
+            let voters = benchmark_voters(options.node_count);
             started
                 && run_timed(
                     options.iterations_per_workload,
                     &mut latencies,
                     |iteration| {
-                        let index = iteration as u64 + 1;
                         let at = iteration % ids.len();
                         let group_id = ids[at];
                         let cluster = &mut clusters[at];
-                        cluster.install_snapshot_with_tail_to(
-                            2,
-                            crate::RaftSnapshot {
-                                // Was the literal 10, so every group's snapshot
-                                // would have claimed to belong to the first one.
-                                group_id,
-                                meta: SnapshotMetadata {
-                                    snapshot_id: format!("bench-snap-{index}"),
-                                    last_log_id: LogId { term: 1, index },
-                                    membership: benchmark_voters(options.node_count),
-                                    members: Vec::new(),
-                                    payload_bytes: 0,
+                        let leader = cluster.leader_id().ok_or(RaftError::NoLeader)?;
+                        let term = cluster.status(leader)?.term;
+                        // Each iteration leaves room for a retained entry after the snapshot.
+                        let index = iteration as u64 * 2 + 1;
+                        let meta = SnapshotMetadata {
+                            snapshot_id: format!("bench-snap-{index}"),
+                            last_log_id: LogId { term, index },
+                            membership: voters.clone(),
+                            members: Vec::new(),
+                            payload_bytes: payload.len() as u64,
+                        };
+                        let target = voters.iter().copied()
+                            .find(|&voter| voter != leader)
+                            .ok_or(RaftError::NoLeader)?;
+                        let expected_applied = if workload == BenchmarkWorkload::SnapshotStreaming {
+                            let chunk_size = payload.len().div_ceil(2).clamp(1, 64 * 1024);
+                            for (chunk, bytes) in payload.chunks(chunk_size).enumerate() {
+                                let offset = chunk * chunk_size;
+                                let next = offset + bytes.len();
+                                let done = next == payload.len();
+                                let response = cluster.install_snapshot_chunk_to(
+                                    target,
+                                    crate::InstallSnapshotRequest {
+                                        group_id,
+                                        term,
+                                        leader_id: leader,
+                                        chunk: crate::SnapshotChunk {
+                                            meta: meta.clone(),
+                                            offset: offset as u64,
+                                            data: bytes.to_vec(),
+                                            done,
+                                        },
+                                    },
+                                )?;
+                                if !response.accepted
+                                    || response.next_offset != next as u64
+                                    || response.committed_index != if done { index } else { 0 }
+                                {
+                                    return Err(RaftError::InvalidRequest(
+                                        "snapshot chunk did not reach the expected offset and commit index".into(),
+                                    ));
+                                }
+                            }
+                            index
+                        } else {
+                            cluster.install_snapshot_with_tail_to(
+                                target,
+                                crate::RaftSnapshot { group_id, meta, payload: payload.clone() },
+                                ApplySnapshotFence {
+                                    applied_index: index,
+                                    commit_index: index,
+                                    installed_snapshot_index: index,
+                                    first_retained_log_index: index + 1,
                                 },
-                                payload: payload.clone(),
-                            },
-                            ApplySnapshotFence {
-                                applied_index: index,
-                                commit_index: index,
-                                installed_snapshot_index: index,
-                                first_retained_log_index: index + 1,
-                            },
-                            Vec::new(),
-                        )?;
+                                vec![LogEntry {
+                                    log_id: LogId { term, index: index + 1 },
+                                    payload: payload.clone(),
+                                    is_command: true,
+                                }],
+                            )?;
+                            index + 1
+                        };
+                        if cluster.status(target)?.last_snapshot_index != index
+                            || cluster.safety_applied_index(target)? != expected_applied
+                        {
+                            return Err(RaftError::InvalidRequest(
+                                "snapshot workload did not install and apply the expected state".into(),
+                            ));
+                        }
                         Ok(())
                     },
                 )
