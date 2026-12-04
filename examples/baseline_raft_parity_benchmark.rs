@@ -88,6 +88,9 @@ fn main() {
         }
     };
     let mut rustraft = RuntimeBenchmarkRunner::new(build_profile);
+    if std::env::var_os("RUSTRAFT_BENCHMARK_TCP_SNAPSHOT_STREAMING").is_some() {
+        rustraft = rustraft.with_tcp_snapshot_streaming();
+    }
     let report =
         matrixraft_run_baseline_raft_parity_benchmark(&mut baseline_raft, &mut rustraft, &options);
     let summary = matrixraft_baseline_raft_benchmark_failure_summary(&report);
