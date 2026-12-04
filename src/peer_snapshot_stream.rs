@@ -1082,10 +1082,26 @@ impl Stream {
         Ok(Some(message))
     }
     pub(super) fn packets(&mut self, group: u64) -> Result<Vec<PeerPacket>, RaftError> {
-        let mut file_packets = None;
-        let mut parts = Vec::new();
+        let packet_reserve = self.packet_reserve;
+        let encode = |part: Fragment| {
+            Ok::<_, RaftError>(PeerPacket {
+                to: part.to,
+                bytes: encode_envelope_reserved(
+                    match (part.promotion_policy, part.file_backed) {
+                        (false, false) => 2,
+                        (false, true) => 3,
+                        (true, false) => 5,
+                        (true, true) => 6,
+                    },
+                    group,
+                    &part,
+                    packet_reserve,
+                )?,
+            })
+        };
+        let mut packets = Vec::new();
         if let Some(ack) = self.ack.take() {
-            parts.push(ack);
+            packets.push(encode(ack)?);
         }
         use std::ops::Bound::{Excluded, Included, Unbounded};
 
@@ -1112,17 +1128,12 @@ impl Stream {
                     }
                     let size = SNAPSHOT_FRAGMENT_BYTES.min(limit - start);
                     if !data_sent && Self::reserve(&self.send_quota, size)? {
-                        let part = Fragment {
-                            offset: start as u64,
-                            ..sending.identity.clone()
-                        };
-                        if part.file_backed {
-                            let mut packets = Vec::new();
+                        if sending.identity.file_backed {
                             for offset in (start..limit).step_by(SNAPSHOT_FRAGMENT_BYTES) {
                                 let size = SNAPSHOT_FRAGMENT_BYTES.min(limit - offset);
                                 let part = Fragment {
                                     offset: offset as u64,
-                                    ..part.clone()
+                                    ..sending.identity.clone()
                                 };
                                 packets.push(PeerPacket {
                                     to,
@@ -1131,17 +1142,17 @@ impl Stream {
                                         group,
                                         offset,
                                         size,
-                                        self.packet_reserve,
+                                        packet_reserve,
                                     )?,
                                 });
                             }
                             sending.sent_until = limit;
-                            file_packets = Some((parts.len(), packets));
                         } else {
-                            parts.push(Fragment {
-                                data: sending.bytes.fragment(sending.offset, size)?,
-                                ..part
-                            });
+                            packets.push(encode(Fragment {
+                                offset: start as u64,
+                                data: sending.bytes.fragment(start, size)?,
+                                ..sending.identity.clone()
+                            })?);
                         }
                         sending.ready = false;
                         sending.locally_deferred = false;
@@ -1151,38 +1162,16 @@ impl Stream {
                     } else {
                         sending.locally_deferred = true;
                         if sending.probe_ready {
-                            parts.push(Fragment {
+                            packets.push(encode(Fragment {
                                 offset: sending.offset as u64,
                                 ack: true,
                                 ..sending.identity.clone()
-                            });
+                            })?);
                             sending.probe_ready = false;
                         }
                     }
                 }
             }
-        }
-        let mut packets = parts
-            .into_iter()
-            .map(|part| {
-                Ok(PeerPacket {
-                    to: part.to,
-                    bytes: encode_envelope_reserved(
-                        match (part.promotion_policy, part.file_backed) {
-                            (false, false) => 2,
-                            (false, true) => 3,
-                            (true, false) => 5,
-                            (true, true) => 6,
-                        },
-                        group,
-                        &part,
-                        self.packet_reserve,
-                    )?,
-                })
-            })
-            .collect::<Result<Vec<_>, RaftError>>()?;
-        if let Some((index, file_packets)) = file_packets {
-            packets.splice(index..index, file_packets);
         }
         Ok(packets)
     }
