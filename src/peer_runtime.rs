@@ -2938,6 +2938,7 @@ pub struct DurablePeer {
     compact_commit_watermarks: bool,
     early_sink: Option<EarlyPacketSink>,
     early_voters: Option<BTreeSet<u64>>,
+    receive_metadata: Vec<u8>,
     pending_apply: u64,
     application_fetch_bytes: Option<u64>,
     bounded_apply: bool,
@@ -3289,6 +3290,7 @@ impl DurablePeer {
             application_fetch_bytes: tuning.application_read_budget(),
             early_sink: None,
             early_voters: None,
+            receive_metadata: Vec::new(),
             bounded_apply: tuning.max_apply_bytes.is_some(),
             automatic_elections: true,
             transfer_timeout_tick: tuning.transfer_timeout_tick,
@@ -4633,11 +4635,11 @@ impl DurablePeer {
             message.merge(original_message)
         }
         .map_err(invalid)?;
-        let mut validation = Vec::new();
         let canonical = if message.snapshot.is_none() {
-            exact_message_without_snapshot(&message, original_message, &mut validation)
+            exact_message_without_snapshot(&message, original_message, &mut self.receive_metadata)
         } else {
-            exact_encoding(&message, original_message, &mut validation)
+            // A complete snapshot can be large. Keep its encoding scratch local.
+            exact_encoding(&message, original_message, &mut Vec::new())
         };
         if !canonical {
             return Err(invalid("noncanonical peer message"));
