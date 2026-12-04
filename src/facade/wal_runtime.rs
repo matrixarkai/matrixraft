@@ -2377,21 +2377,34 @@ fn truncate_wal_segment(path: &Path, valid_end_offset: u64) -> Result<(), RaftEr
 /// sealed legacy segment stays readable through the legacy arm and is rewritten
 /// in the new shape the next time compaction touches it.
 fn open_segment_for_append(dir: &Path, segment_id: u64) -> Result<File, RaftError> {
+    use std::io::Read;
+
     let path = wal_segment_path(dir, segment_id);
-    let existing = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-    if existing > 0 {
-        let current = fs::read(&path)
-            .map(|bytes| bytes.starts_with(crate::wal_binary::SEGMENT_MAGIC))
-            .unwrap_or(false);
-        if !current {
-            // Whatever shape it is in -- JSON from before the frame, or a frame
-            // with the older digest -- read it with the reader that recognises
-            // all of them and write it back in the current one.
-            //
-            // Reading it as JSON unconditionally, which is what this did while
-            // there was only one framed shape, would parse a framed segment as
-            // zero records and rewrite the file empty. That is silent data
-            // loss, and it is the whole reason the magic carries a version.
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(&path)
+        .map_err(|err| wal_file_error("failed to open WAL segment", &err))?;
+    let len = file
+        .metadata()
+        .map_err(|err| wal_file_error("failed to read WAL segment length", &err))?
+        .len();
+    let magic = crate::wal_binary::SEGMENT_MAGIC;
+    if len == 0 {
+        file.write_all(magic)
+            .and_then(|_| file.flush())
+            .map_err(|err| RaftError::Storage(format!("failed to write WAL magic: {err}")))?;
+    } else {
+        let mut header = [0; crate::wal_binary::SEGMENT_MAGIC.len()];
+        if len >= header.len() as u64 {
+            file.rewind()
+                .and_then(|_| file.read_exact(&mut header))
+                .map_err(|err| wal_file_error("failed to read WAL segment header", &err))?;
+        }
+        if &header != magic {
+            // Legacy JSON and older framed segments must be converted before
+            // the first append in the current format.
             let records = matrixraft_read_wal_segment_file(&path)?;
             let converted = WalSegment {
                 segment_id,
@@ -2403,17 +2416,6 @@ fn open_segment_for_append(dir: &Path, segment_id: u64) -> Result<File, RaftErro
             };
             write_wal_segment_file(dir, &converted)?;
         }
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .read(true)
-        .open(&path)
-        .map_err(|err| wal_file_error("failed to open WAL segment", &err))?;
-    if fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) == 0 {
-        file.write_all(crate::wal_binary::SEGMENT_MAGIC)
-            .and_then(|_| file.flush())
-            .map_err(|err| RaftError::Storage(format!("failed to write WAL magic: {err}")))?;
     }
     Ok(file)
 }
