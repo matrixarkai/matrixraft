@@ -1157,9 +1157,17 @@ fn snapshot_confirmation_sends_promotion_without_an_empty_append() {
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let [ack] = c.held_acks.as_slice() else {
-        panic!("expected one durable checkpoint acknowledgment");
-    };
+    // A following append can be acknowledged in the same pump round. Only
+    // deliver the checkpoint confirmation, which carries no commit watermark.
+    let ack = c
+        .held_acks
+        .iter()
+        .find(|packet| {
+            let envelope = MembershipPacket::decode(packet.bytes.as_slice()).unwrap();
+            let message = Message::decode(envelope.message.as_slice()).unwrap();
+            message.index == cut && message.commit == 0
+        })
+        .expect("expected a durable checkpoint acknowledgment");
     let leader = c.peers.get_mut(&1).unwrap();
     leader.step(&ack.bytes).unwrap();
     let packets = leader.process_ready(|_, _| Ok(())).unwrap();
