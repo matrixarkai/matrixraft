@@ -525,7 +525,7 @@ where
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
-        fold_wal_entries_step(&mut folded_entries, record);
+        fold_owned_wal_entries_step(&mut folded_entries, record);
         out.push(whole_from_folded(record, &folded_entries));
     }
     out
@@ -536,15 +536,40 @@ where
 /// A whole record replaces them. A delta truncates back to where it starts and
 /// then extends, so a record that rewrites a diverged tail wins over what it
 /// replaces rather than being appended after it.
-fn fold_wal_entries_step(folded: &mut Vec<LogEntry>, record: &WalRecord) {
+fn extend_wal_entries_from_delta<'a, T: std::borrow::Borrow<LogEntry>>(
+    folded: &mut Vec<T>,
+    record: &'a WalRecord,
+    project: impl FnMut(&'a LogEntry) -> T,
+) {
+    if let Some(first) = record.entries.first() {
+        let cut = folded.partition_point(|entry| entry.borrow().log_id.index < first.log_id.index);
+        folded.truncate(cut);
+    }
+    folded.extend(record.entries.iter().map(project));
+}
+
+fn fold_owned_wal_entries_step(folded: &mut Vec<LogEntry>, record: &WalRecord) {
     if record.entries_are_delta {
-        if let Some(first) = record.entries.first() {
-            let cut = folded.partition_point(|entry| entry.log_id.index < first.log_id.index);
-            folded.truncate(cut);
-        }
-        folded.extend(record.entries.iter().cloned());
+        extend_wal_entries_from_delta(folded, record, LogEntry::clone);
     } else {
         folded.clone_from(&record.entries);
+    }
+}
+
+pub(crate) fn fold_wal_entry_references<'a>(
+    folded: &mut Vec<&'a LogEntry>,
+    records: &'a [WalRecord],
+) {
+    for record in records {
+        if !matrixraft_wal_checksum_valid(record) {
+            break;
+        }
+        if record.entries_are_delta {
+            extend_wal_entries_from_delta(folded, record, |entry| entry);
+        } else {
+            folded.clear();
+            folded.extend(&record.entries);
+        }
     }
 }
 
@@ -566,7 +591,7 @@ fn whole_from_folded(record: &WalRecord, folded: &[LogEntry]) -> WalRecord {
 /// record". This answers only "what does it look like at the end", which is what
 /// compaction needs when it has to turn a delta back into a whole record, and
 /// what a reopen needs to know what the retained records already cover. Both
-/// share one `fold_wal_entries_step`, so the two cannot drift apart.
+/// share one delta fold, so the two cannot drift apart.
 ///
 /// Like the record fold, this stops at the first record whose checksum does not
 /// validate, which is where a reader scanning for a valid prefix would stop.
@@ -594,7 +619,7 @@ where
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
-        fold_wal_entries_step(&mut folded, record);
+        fold_owned_wal_entries_step(&mut folded, record);
     }
     folded
 }
@@ -615,7 +640,7 @@ pub fn matrixraft_fold_wal_latest_record(stored: &[WalRecord]) -> Option<WalReco
         if !matrixraft_wal_checksum_valid(record) {
             break;
         }
-        fold_wal_entries_step(&mut folded, record);
+        fold_owned_wal_entries_step(&mut folded, record);
         last = Some(record);
     }
     last.map(|record| whole_from_folded(record, &folded))
@@ -670,12 +695,12 @@ pub(crate) fn recover_from_wal_record_iter<'a>(
         let mut folded: Vec<LogEntry> = Vec::new();
         let mut records = stored.clone();
         for record in records.by_ref().take(position) {
-            fold_wal_entries_step(&mut folded, record);
+            fold_owned_wal_entries_step(&mut folded, record);
         }
         let Some(record) = records.next() else {
             continue;
         };
-        fold_wal_entries_step(&mut folded, record);
+        fold_owned_wal_entries_step(&mut folded, record);
         let whole = whole_from_folded(record, &folded);
         if matrixraft_validate_hard_state_persistence(&whole).is_ok()
             && matrixraft_validate_apply_snapshot_fence(&whole).is_ok()
