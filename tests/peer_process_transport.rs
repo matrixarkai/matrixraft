@@ -856,6 +856,8 @@ fn peer_transport_child() {
             wal_zero_fill_bytes,
             compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
                 .is_some(),
+            short_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_SHORT_WATERMARKS")
+                .is_some(),
             ..Default::default()
         };
         if learner_bootstrap {
@@ -2215,6 +2217,8 @@ mod shared_processes {
             .unwrap();
         let tuning = PeerTuning {
             compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
+                .is_some(),
+            short_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_SHORT_WATERMARKS")
                 .is_some(),
             ..Default::default()
         };

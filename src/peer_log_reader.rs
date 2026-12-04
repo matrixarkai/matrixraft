@@ -419,16 +419,34 @@ impl PeerLogReader {
     fn read_record(
         identity: &Identity<'_>,
         offset: u64,
-        input: &mut impl Read,
+        input: &mut std::io::Take<&mut File>,
         remaining: &mut u64,
         bytes: &mut prost::bytes::BytesMut,
         validation: &mut Vec<u8>,
     ) -> Result<(WalBatch, prost::bytes::Bytes, usize), RaftError> {
-        if *remaining < 24 {
+        if *remaining < 16 {
             return Err(storage_error("incomplete captured peer log header"));
         }
         let mut header = [0; 24];
-        input.read_exact(&mut header).map_err(storage_error)?;
+        let read = (*remaining).min(header.len() as u64) as usize;
+        input
+            .read_exact(&mut header[..read])
+            .map_err(storage_error)?;
+        if &header[..4] == SHORT_COMMIT_WATERMARK_MAGIC {
+            decode_commit_watermark(&header[..16], identity.group, identity.node, offset)?;
+            *remaining -= 16;
+            if read > 16 {
+                input
+                    .get_mut()
+                    .seek(SeekFrom::Start(offset + 16))
+                    .map_err(storage_error)?;
+                input.set_limit(*remaining);
+            }
+            return Ok((WalBatch::default(), prost::bytes::Bytes::new(), 0));
+        }
+        if *remaining < 24 {
+            return Err(storage_error("incomplete captured peer log header"));
+        }
         if header[..4] == COMMIT_WATERMARK_MAGIC[..4] {
             decode_commit_watermark(&header, identity.group, identity.node, offset)?;
             *remaining -= header.len() as u64;
@@ -499,7 +517,7 @@ impl PeerLogReader {
         let mut validation = Vec::new();
         let mut bytes = prost::bytes::BytesMut::new();
         while remaining > 0 {
-            let (mut record, wire, size) = Self::read_record(
+            let (mut record, wire, _) = Self::read_record(
                 &identity,
                 self.length - remaining,
                 &mut input,
@@ -507,7 +525,7 @@ impl PeerLogReader {
                 &mut bytes,
                 &mut validation,
             )?;
-            let end_offset = offset + 24 + size as u64;
+            let end_offset = self.length - remaining;
             let mut first = None;
             let mut count = 0u64;
             for encoded in std::mem::take(&mut record.entries) {
