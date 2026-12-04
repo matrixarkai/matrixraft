@@ -2602,13 +2602,13 @@ fn report_write_quorum_latency(commit_times: &mut [QuorumMeasurement]) -> u128 {
 #[test]
 #[ignore = "run explicitly to measure three-voter writes around leader failover"]
 fn three_voter_write_failover_measurements() {
-    run_write_failover_measurements(3, benchmark_payload_bytes());
+    run_write_failover_measurements(3, benchmark_payload_bytes(4096));
 }
 
 #[test]
 #[ignore = "run explicitly to measure five-voter writes around leader failover"]
 fn five_voter_write_failover_measurements() {
-    run_write_failover_measurements(5, benchmark_payload_bytes());
+    run_write_failover_measurements(5, benchmark_payload_bytes(4096));
 }
 
 fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
@@ -2997,8 +2997,8 @@ fn three_voter_single_key_write_measurements() {
     run_durable_batch(3, 4096, 256, 1, false, false);
 }
 
-fn benchmark_payload_bytes() -> usize {
-    std::env::var("MATRIXRAFT_BENCH_PAYLOAD_BYTES").map_or(4096, |value| {
+fn benchmark_payload_bytes(default_bytes: usize) -> usize {
+    std::env::var("MATRIXRAFT_BENCH_PAYLOAD_BYTES").map_or(default_bytes, |value| {
         value
             .parse::<usize>()
             .ok()
@@ -3018,13 +3018,13 @@ fn five_voter_single_key_write_measurements() {
             .filter(|count| (1..=512).contains(count))
             .expect("MATRIXRAFT_BENCH_PROPOSALS must be between 1 and 512")
     });
-    run_durable_batch(5, benchmark_payload_bytes(), proposals, 1, false, false);
+    run_durable_batch(5, benchmark_payload_bytes(4096), proposals, 1, false, false);
 }
 
 #[test]
 #[ignore = "run explicitly to measure grouped five-voter writes"]
 fn five_voter_grouped_write_measurements() {
-    run_durable_batch(5, benchmark_payload_bytes(), 512, 16, true, true);
+    run_durable_batch(5, benchmark_payload_bytes(4096), 512, 16, true, true);
 }
 
 #[test]
@@ -3037,7 +3037,7 @@ fn five_voter_coalesced_write_measurements() {
             .filter(|sets| (1..=256).contains(sets))
             .expect("MATRIXRAFT_BENCH_WRITE_SETS must be between 1 and 256")
     });
-    run_durable_batch(5, benchmark_payload_bytes(), sets * 16, 16, true, false);
+    run_durable_batch(5, benchmark_payload_bytes(4096), sets * 16, 16, true, false);
 }
 
 #[test]
@@ -3661,6 +3661,7 @@ fn five_voter_leader_transfer_measurements() {
             .filter(|rounds| (1..=256).contains(rounds))
             .expect("MATRIXRAFT_BENCH_TRANSFER_ROUNDS must be between 1 and 256")
     });
+    let payload_bytes = benchmark_payload_bytes(64);
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
     let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
     let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
@@ -3687,7 +3688,7 @@ fn five_voter_leader_transfer_measurements() {
         }
     }
     let mut leader = 0;
-    let probe = vec![vec![42; 64]];
+    let mut probe = vec![vec![0; payload_bytes]];
     let mut expected = Vec::new();
     let mut transfers = Vec::with_capacity(rounds);
     let mut transfer_packets = 0;
@@ -3699,8 +3700,9 @@ fn five_voter_leader_transfer_measurements() {
                 voter.connection.borrow_mut().take();
             }
         }
-        let writes: Vec<_> = (0..8)
-            .map(|entry| vec![(round * 8 + entry) as u8; 64])
+        let offset = round * 9;
+        let writes: Vec<_> = (offset..offset + 8)
+            .map(|entry| vec![entry as u8; payload_bytes])
             .collect();
         let write_width = if serial_writes { 1 } else { writes.len() };
         for entries in writes.chunks(write_width) {
@@ -3716,6 +3718,7 @@ fn five_voter_leader_transfer_measurements() {
                 voters[former].connection.borrow_mut().take();
             }
         }
+        probe[0].fill((offset + 8) as u8);
         let started = Instant::now();
         let mut early_ack = None;
         let mut handoff = voters[leader].request(Request::TransferLeader {
@@ -3829,7 +3832,7 @@ fn five_voter_leader_transfer_measurements() {
         transfers[(transfers.len() * 99).div_ceil(100) - 1];
     let median = transfers[(transfers.len() - 1) / 2].0;
     println!(
-        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe} serial_writes={serial_writes}",
+        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe} serial_writes={serial_writes} payload_bytes={payload_bytes}",
         transfers.len(),
         expected.len(),
         total.as_micros(),
