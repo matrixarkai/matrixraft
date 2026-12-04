@@ -1868,6 +1868,87 @@ mod shared_processes {
         ready_nanos: u64,
     }
 
+    const GROUP_PROPOSE: u8 = 0x90;
+    const GROUP_STEP: u8 = 0x91;
+
+    #[derive(prost::Message)]
+    struct GroupPacket {
+        #[prost(uint64, tag = "1")]
+        destination: u64,
+        #[prost(uint32, tag = "2")]
+        group: u32,
+        #[prost(bytes = "vec", tag = "3")]
+        bytes: Vec<u8>,
+    }
+
+    #[derive(prost::Message)]
+    struct GroupFrame {
+        #[prost(message, repeated, tag = "1")]
+        packets: Vec<GroupPacket>,
+        #[prost(bytes = "vec", tag = "2")]
+        metadata: Vec<u8>,
+    }
+
+    fn push_group_packets(packets: Vec<(u64, usize, Vec<u8>)>) -> Vec<GroupPacket> {
+        packets
+            .into_iter()
+            .map(|(destination, group, bytes)| GroupPacket {
+                destination,
+                group: group.try_into().unwrap(),
+                bytes,
+            })
+            .collect()
+    }
+
+    fn take_group_packets(frame: GroupFrame) -> Vec<(u64, usize, Vec<u8>)> {
+        frame
+            .packets
+            .into_iter()
+            .map(|packet| (packet.destination, packet.group as usize, packet.bytes))
+            .collect()
+    }
+
+    fn exchange_group_packets(voter: &Voter, request: GroupRequest) -> GroupReply {
+        if std::env::var_os("MATRIXRAFT_BENCH_BINARY_GROUP_PACKETS").is_none() {
+            return voter.exchange(request);
+        }
+        use prost::Message as _;
+        let (tag, bytes) = match request {
+            GroupRequest::Propose(payloads) => (
+                GROUP_PROPOSE,
+                DirectGroup {
+                    entries: payloads
+                        .into_iter()
+                        .map(Option::unwrap_or_default)
+                        .collect(),
+                }
+                .encode_to_vec(),
+            ),
+            GroupRequest::Step(packets) => (
+                GROUP_STEP,
+                GroupFrame {
+                    packets: push_group_packets(
+                        packets
+                            .into_iter()
+                            .map(|(group, bytes)| (0, group, bytes))
+                            .collect(),
+                    ),
+                    metadata: Vec::new(),
+                }
+                .encode_to_vec(),
+            ),
+            _ => unreachable!("only data-bearing requests use binary frames"),
+        };
+        voter.with_connection(|stream| {
+            send_frame(stream, Some(tag), &bytes);
+            let frame = receive_frame(stream).expect("group voter closed before replying");
+            let frame = GroupFrame::decode(frame.as_slice()).unwrap();
+            let mut reply: GroupReply = serde_json::from_slice(&frame.metadata).unwrap();
+            reply.packets = take_group_packets(frame);
+            reply
+        })
+    }
+
     fn durable_quorum_writes() -> bool {
         std::env::var_os("MATRIXRAFT_BENCH_REPLAYABLE_QUORUM_WRITES").is_none()
     }
@@ -1918,7 +1999,28 @@ mod shared_processes {
         for connection in listener.incoming() {
             let mut stream = connection.unwrap();
             configure_stream(&stream);
-            while let Some(request) = receive_next::<GroupRequest>(&mut stream) {
+            while let Some(frame) = receive_frame(&mut stream) {
+                use prost::Message as _;
+                let binary = matches!(frame.first(), Some(&GROUP_PROPOSE | &GROUP_STEP));
+                let request = match frame.first() {
+                    Some(&GROUP_PROPOSE) => {
+                        let entries = DirectGroup::decode(&frame[1..]).unwrap().entries;
+                        let entries: [Vec<u8>; 2] = entries.try_into().unwrap();
+                        GroupRequest::Propose(
+                            entries.map(|entry| (!entry.is_empty()).then_some(entry)),
+                        )
+                    }
+                    Some(&GROUP_STEP) => {
+                        let frame = GroupFrame::decode(&frame[1..]).unwrap();
+                        GroupRequest::Step(
+                            take_group_packets(frame)
+                                .into_iter()
+                                .map(|(_, group, bytes)| (group, bytes))
+                                .collect(),
+                        )
+                    }
+                    _ => serde_json::from_slice(&frame).unwrap(),
+                };
                 if let GroupRequest::ProcessAllocations(active) = request {
                     send(&mut stream, &set_process_allocation_window(active));
                     continue;
@@ -2009,33 +2111,39 @@ mod shared_processes {
                     allocations.calls += after.calls - before.calls;
                     allocations.requested_bytes += after.requested_bytes - before.requested_bytes;
                 }
-                send(
-                    &mut stream,
-                    &GroupReply {
-                        packets,
-                        applied: if inspect {
-                            applied.clone()
-                        } else {
-                            Default::default()
-                        },
-                        applied_counts: std::array::from_fn(|group| applied[group].len()),
-                        barriers: if shared {
-                            coordinator.barriers()
-                        } else {
-                            peers
-                                .iter()
-                                .map(|peer| peer.persisted_wal_barriers().unwrap())
-                                .sum()
-                        },
-                        wal_bytes: peers
-                            .iter()
-                            .map(|peer| peer.persisted_wal_bytes().unwrap())
-                            .sum(),
-                        allocations,
-                        ready_nanos,
-                        leaders: std::array::from_fn(|group| peers[group].is_leader()),
+                let mut reply = GroupReply {
+                    packets,
+                    applied: if inspect {
+                        applied.clone()
+                    } else {
+                        Default::default()
                     },
-                );
+                    applied_counts: std::array::from_fn(|group| applied[group].len()),
+                    barriers: if shared {
+                        coordinator.barriers()
+                    } else {
+                        peers
+                            .iter()
+                            .map(|peer| peer.persisted_wal_barriers().unwrap())
+                            .sum()
+                    },
+                    wal_bytes: peers
+                        .iter()
+                        .map(|peer| peer.persisted_wal_bytes().unwrap())
+                        .sum(),
+                    allocations,
+                    ready_nanos,
+                    leaders: std::array::from_fn(|group| peers[group].is_leader()),
+                };
+                if binary {
+                    let frame = GroupFrame {
+                        packets: push_group_packets(std::mem::take(&mut reply.packets)),
+                        metadata: serde_json::to_vec(&reply).unwrap(),
+                    };
+                    send_frame(&mut stream, None, &frame.encode_to_vec());
+                } else {
+                    send(&mut stream, &reply);
+                }
             }
         }
     }
@@ -2167,7 +2275,7 @@ mod shared_processes {
                             let tx = tx.clone();
                             scope.spawn(move || {
                                 let reply: GroupReply =
-                                    follower.exchange(GroupRequest::Step(input));
+                                    exchange_group_packets(follower, GroupRequest::Step(input));
                                 tx.send(reply.packets).unwrap();
                             });
                         }
@@ -2186,7 +2294,7 @@ mod shared_processes {
                         }
                         if !leader_input.is_empty() {
                             let reply: GroupReply =
-                                leader.exchange(GroupRequest::Step(leader_input));
+                                exchange_group_packets(leader, GroupRequest::Step(leader_input));
                             observe_apply(&reply, Instant::now());
                             packets.extend(reply.packets);
                         }
@@ -2204,7 +2312,7 @@ mod shared_processes {
                             .map(|(voter, incoming)| {
                                 scope.spawn(move || {
                                     let reply =
-                                        voter.exchange::<GroupReply>(GroupRequest::Step(incoming));
+                                        exchange_group_packets(voter, GroupRequest::Step(incoming));
                                     (reply, Instant::now())
                                 })
                             })
@@ -2217,7 +2325,8 @@ mod shared_processes {
                     });
                 } else {
                     for (voter, incoming) in deliveries {
-                        let result: GroupReply = voter.exchange(GroupRequest::Step(incoming));
+                        let result: GroupReply =
+                            exchange_group_packets(voter, GroupRequest::Step(incoming));
                         observe_apply(&result, Instant::now());
                         packets.extend(result.packets);
                     }
@@ -2262,7 +2371,8 @@ mod shared_processes {
                 group.extend(payload.iter().cloned());
             }
             let started = Instant::now();
-            let proposed: GroupReply = voters[0].exchange(GroupRequest::Propose(payloads));
+            let proposed: GroupReply =
+                exchange_group_packets(&voters[0], GroupRequest::Propose(payloads));
             proposal_latencies.push(started.elapsed());
             assert_eq!(proposed.applied_counts, expected_counts);
             assert_eq!(
