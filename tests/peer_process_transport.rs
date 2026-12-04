@@ -1853,6 +1853,7 @@ mod shared_processes {
         Propose([Option<Vec<u8>>; 2]),
         Step(Vec<(usize, Vec<u8>)>),
         Inspect,
+        ProcessAllocations(bool),
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1918,6 +1919,10 @@ mod shared_processes {
             let mut stream = connection.unwrap();
             configure_stream(&stream);
             while let Some(request) = receive_next::<GroupRequest>(&mut stream) {
+                if let GroupRequest::ProcessAllocations(active) = request {
+                    send(&mut stream, &set_process_allocation_window(active));
+                    continue;
+                }
                 let inspect = matches!(&request, GroupRequest::Inspect);
                 let before = ALLOCATIONS.get();
                 match request {
@@ -1959,6 +1964,7 @@ mod shared_processes {
                         }
                     }
                     GroupRequest::Inspect => {}
+                    GroupRequest::ProcessAllocations(_) => unreachable!(),
                 }
                 let mut apply =
                     |group: usize, batch: matrixraft::peer_runtime::ApplicationBatch<'_>| {
@@ -2229,6 +2235,12 @@ mod shared_processes {
         let barriers_per_append = 1 + u64::from(durable_commands);
         let mut leader_barrier_budget = 0;
         let mut paired_rounds = 0;
+        let process_allocations = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").is_some();
+        if process_allocations {
+            for voter in &voters {
+                let _: PeerAllocations = voter.exchange(GroupRequest::ProcessAllocations(true));
+            }
+        }
         report_benchmark_boundary("workload", "start");
         for round in 0..rounds {
             let paired = secondary_every.is_some_and(|interval| (round + 1) % interval == 0);
@@ -2266,6 +2278,20 @@ mod shared_processes {
             traffic.encoded_bytes += exchange.encoded_bytes;
         }
         report_benchmark_boundary("workload", "end");
+        if process_allocations {
+            let mut total = PeerAllocations::default();
+            for voter in &voters {
+                let result: PeerAllocations =
+                    voter.exchange(GroupRequest::ProcessAllocations(false));
+                total.calls += result.calls;
+                total.requested_bytes += result.requested_bytes;
+            }
+            assert!(total.calls > 0 && total.requested_bytes > 0);
+            println!(
+                "process_allocation_voters={count} allocation_calls={} requested_allocation_bytes={}",
+                total.calls, total.requested_bytes,
+            );
+        }
         let mut wal_bytes = 0;
         let mut total_barriers = 0;
         let mut leader_barriers = 0;
