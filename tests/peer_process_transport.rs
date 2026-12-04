@@ -858,6 +858,8 @@ fn peer_transport_child() {
                 .is_some(),
             short_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_SHORT_WATERMARKS")
                 .is_some(),
+            compact_command_records: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_COMMAND_RECORDS")
+                .is_some(),
             ..Default::default()
         };
         if learner_bootstrap {
@@ -2219,6 +2221,8 @@ mod shared_processes {
             compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
                 .is_some(),
             short_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_SHORT_WATERMARKS")
+                .is_some(),
+            compact_command_records: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_COMMAND_RECORDS")
                 .is_some(),
             ..Default::default()
         };

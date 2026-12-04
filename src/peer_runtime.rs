@@ -105,6 +105,7 @@ const WAL_LIMIT: u64 = 512 * 1024 * 1024;
 const MAGIC: &[u8; 4] = b"MRPW";
 const COMMIT_WATERMARK_MAGIC: &[u8; 8] = b"MRPC0001";
 const SHORT_COMMIT_WATERMARK_MAGIC: &[u8; 4] = b"MRPD";
+const COMPACT_COMMAND_RECORD_VERSION: u32 = 5;
 /// Frame magic of a journal laid out for zero-filled preallocation. Its frames end in one
 /// `FRAME_END` byte after the payload, which is what lets recovery tell a write that was cut short
 /// from a record that was damaged after it was acknowledged. A reader that does not know this magic
@@ -189,6 +190,9 @@ pub struct PeerTuning {
     /// With compact watermarks enabled, write a shorter frame for 32-bit indexes.
     /// Enable after all readers support the short frame format.
     pub short_commit_watermarks: bool,
+    /// Store the command marker once per all-command WAL record.
+    /// Enable after all readers support compact command records.
+    pub compact_command_records: bool,
     /// Optional bounded waiting window for out-of-order follower appends.
     /// None retains immediate core processing and rejection of missing prefixes.
     pub append_reorder: Option<AppendReorderTuning>,
@@ -233,6 +237,7 @@ impl Default for PeerTuning {
             wal_zero_fill_bytes: None,
             compact_commit_watermarks: false,
             short_commit_watermarks: false,
+            compact_command_records: false,
             append_reorder: None,
             max_inflight_apply_tasks: None,
             startup_election_delay: None,
@@ -916,6 +921,65 @@ fn digest_extend(state: u64, bytes: &[u8]) -> u64 {
         (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     })
 }
+
+fn wal_configuration_digest(voters: &[u64], permitted: &[u64]) -> u64 {
+    [voters, permitted]
+        .into_iter()
+        .fold(digest(b"matrixraft-wal-configuration"), |h, ids| {
+            let h = digest_extend(h, &(ids.len() as u64).to_be_bytes());
+            ids.iter()
+                .fold(h, |h, id| digest_extend(h, &id.to_be_bytes()))
+        })
+}
+
+fn wal_record_checksum(bytes: &[u8], configuration: &WalConfiguration<'_>) -> u64 {
+    let checksum = digest(bytes);
+    // Compact records start with the canonical one-byte version field.
+    if bytes.starts_with(&[8, COMPACT_COMMAND_RECORD_VERSION as u8]) {
+        digest_extend(checksum, &configuration.digest.to_be_bytes())
+    } else {
+        checksum
+    }
+}
+
+struct WalConfiguration<'a> {
+    voters: &'a [u64],
+    permitted: &'a [u64],
+    digest: u64,
+}
+
+impl<'a> WalConfiguration<'a> {
+    fn new(voters: &'a [u64], permitted: &'a [u64]) -> Self {
+        Self {
+            voters,
+            permitted,
+            digest: wal_configuration_digest(voters, permitted),
+        }
+    }
+}
+
+impl WalBatch {
+    fn matches_configuration(&self, configuration: &WalConfiguration<'_>, offset: u64) -> bool {
+        if self.version == COMPACT_COMMAND_RECORD_VERSION {
+            offset != 0
+                && self.voters.is_empty()
+                && self.permitted.is_empty()
+                && !self.entries.is_empty()
+                && self.durable_commands
+                && self.witness_identity.is_empty()
+                && self.snapshot.is_empty()
+                && self.payload_manifest.is_empty()
+                && self.promotion_policy.is_empty()
+                && self.flushed_index == 0
+                && self.flushed_membership.is_empty()
+                && self.snapshot_offset == 0
+                && self.snapshot_total == 0
+                && self.snapshot_digest == 0
+        } else {
+            self.voters == configuration.voters && self.permitted == configuration.permitted
+        }
+    }
+}
 fn watermark_checksum(prefix: &[u8], group: u64, node: u64, offset: u64) -> u64 {
     let checksum = digest(prefix);
     let checksum = digest_extend(checksum, &group.to_be_bytes());
@@ -1222,6 +1286,7 @@ struct RecoveredEntryHeader {
     term: u64,
 }
 fn install_recovered_entries(store: &PeerStorage, batch: WalBatch) -> Result<(), RaftError> {
+    let compact = batch.version == COMPACT_COMMAND_RECORD_VERSION;
     let hs = if batch.hard_state.is_empty() {
         None
     } else {
@@ -1235,6 +1300,7 @@ fn install_recovered_entries(store: &PeerStorage, batch: WalBatch) -> Result<(),
     let mut decoded = Entry::default();
     for encoded in &batch.entries {
         merge_entry_reusing_payload_storage(encoded.clone(), &mut decoded)?;
+        restore_wal_command_context(compact, decoded.entry_type, &mut decoded.context)?;
         if !witness_wire::valid_entry_role(
             &store.witness_identity,
             decoded.entry_type,
@@ -1310,6 +1376,7 @@ fn install_recovered_entries(store: &PeerStorage, batch: WalBatch) -> Result<(),
     let mut core = store.wl();
     for encoded in batch.entries {
         merge_entry_reusing_payload_storage(encoded, &mut decoded)?;
+        restore_wal_command_context(compact, decoded.entry_type, &mut decoded.context)?;
         if decoded.index >= cached_first {
             core.append(std::slice::from_ref(&decoded))
                 .map_err(storage_error)?;
@@ -1324,6 +1391,20 @@ fn install_recovered_entries(store: &PeerStorage, batch: WalBatch) -> Result<(),
             .into_iter()
             .filter(|(index, _)| *index >= cached_first),
     );
+    Ok(())
+}
+
+fn restore_wal_command_context(
+    compact: bool,
+    entry_type: i32,
+    context: &mut Vec<u8>,
+) -> Result<(), RaftError> {
+    if compact {
+        if entry_type != EntryType::EntryNormal as i32 || !context.is_empty() {
+            return Err(storage_error("invalid compact WAL command"));
+        }
+        context.extend_from_slice(commands::COMMAND_CONTEXT);
+    }
     Ok(())
 }
 fn install_local(
@@ -1670,6 +1751,7 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     }
 }
 struct Journal {
+    compact_configuration_digest: Option<u64>,
     ready_record_buffer: Vec<u8>,
     ready_batch: WalBatch,
     #[cfg(target_os = "linux")]
@@ -1803,6 +1885,7 @@ impl Journal {
         let mut flushed_index = 0u64;
         let mut flushed_membership = Vec::new();
         let mut identity_seen = false;
+        let configuration = WalConfiguration::new(&options.voters, &store.permitted);
         while offset < length {
             let remaining = length - offset;
             let mut header = [0; 24];
@@ -1890,7 +1973,9 @@ impl Journal {
                 file.read_exact(&mut last).map_err(storage_error)?;
                 terminator = last[0];
             }
-            if digest(&bytes) != u64::from_be_bytes(header[16..24].try_into().unwrap()) {
+            if wal_record_checksum(&bytes, &configuration)
+                != u64::from_be_bytes(header[16..24].try_into().unwrap())
+            {
                 // Cut short: the last byte of the frame was never written, and nothing was
                 // written after it. A frame whose last byte is present, or that has anything
                 // after it, was written in full and then damaged.
@@ -1908,7 +1993,7 @@ impl Journal {
                 return Err(storage_error("peer WAL frame terminator damaged"));
             }
             let wire = bytes.freeze();
-            let record = WalBatch::decode(wire.clone()).map_err(storage_error)?;
+            let mut record = WalBatch::decode(wire.clone()).map_err(storage_error)?;
             if !witness_identity::matches(&store.witness_identity, &record.witness_identity)
                 || (offset == 0
                     && record.witness_identity.is_empty()
@@ -1922,16 +2007,18 @@ impl Journal {
             identity_seen |= !record.witness_identity.is_empty();
             if !matches!(
                 (record.version, record.snapshot.is_empty()),
-                (1, true) | (2, false) | (3, false) | (4, false)
+                (1 | COMPACT_COMMAND_RECORD_VERSION, true) | (2, false) | (3, false) | (4, false)
             ) || (record.version == 4) == record.payload_manifest.is_empty()
                 || (record.snapshot.is_empty() && !record.promotion_policy.is_empty())
                 || record.group != options.group_id
                 || record.node != options.node_id
-                || record.voters != options.voters
-                || record.permitted != store.permitted
+                || !record.matches_configuration(&configuration, offset)
                 || !exact_batch_encoding(&record, &wire, &mut validation)
             {
                 return Err(storage_error("peer WAL identity or encoding mismatch"));
+            }
+            if record.version == COMPACT_COMMAND_RECORD_VERSION && store.permitted.is_empty() {
+                record.voters.clone_from(&options.voters);
             }
             flushed_membership::validate_record_for(
                 &record,
@@ -1999,6 +2086,7 @@ impl Journal {
         .and_then(|f| f.sync_all())
         .map_err(storage_error)?;
         let mut journal = Self {
+            compact_configuration_digest: None,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
             #[cfg(target_os = "linux")]
@@ -2057,6 +2145,7 @@ impl Journal {
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         let mut replacement = Journal {
+            compact_configuration_digest: self.compact_configuration_digest,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
             #[cfg(target_os = "linux")]
@@ -2764,9 +2853,10 @@ impl Journal {
         metadata: &mut Vec<u8>,
     ) -> Result<(), RaftError> {
         #[derive(Clone, Copy, Default)]
-        struct Fields {
+        struct Fields<'a> {
             before_data: (usize, usize),
             before_context: (usize, usize),
+            context: &'a [u8],
         }
 
         if entries.is_empty()
@@ -2779,9 +2869,17 @@ impl Journal {
         {
             return Err(storage_error("decoded entry WAL record shape is invalid"));
         }
+        let compact = self.compact_configuration_digest.filter(|_| {
+            self.length != 0
+                && batch.version == 1
+                && batch.durable_commands
+                && batch.witness_identity.is_empty()
+                && entries.iter().all(commands::is_command)
+        });
+        let version = compact.map_or(batch.version, |_| COMPACT_COMMAND_RECORD_VERSION);
         metadata.clear();
-        if batch.version != 0 {
-            prost::encoding::uint32::encode(1, &batch.version, &mut *metadata);
+        if version != 0 {
+            prost::encoding::uint32::encode(1, &version, &mut *metadata);
         }
         if batch.group != 0 {
             prost::encoding::uint64::encode(2, &batch.group, &mut *metadata);
@@ -2789,7 +2887,9 @@ impl Journal {
         if batch.node != 0 {
             prost::encoding::uint64::encode(3, &batch.node, &mut *metadata);
         }
-        prost::encoding::uint64::encode_packed(4, &batch.voters, &mut *metadata);
+        if compact.is_none() {
+            prost::encoding::uint64::encode_packed(4, &batch.voters, &mut *metadata);
+        }
         if !batch.hard_state.is_empty() {
             prost::encoding::bytes::encode(5, &batch.hard_state, &mut *metadata);
         }
@@ -2809,7 +2909,15 @@ impl Journal {
                 prost::encoding::WireType::LengthDelimited,
                 &mut *metadata,
             );
-            prost::encoding::encode_varint(entry.encoded_len() as u64, &mut *metadata);
+            let (context, entry_size) = if compact.is_some() {
+                let omitted = 1
+                    + prost::encoding::encoded_len_varint(entry.context.len() as u64)
+                    + entry.context.len();
+                (&[][..], entry.encoded_len() - omitted)
+            } else {
+                (entry.context.as_slice(), entry.encoded_len())
+            };
+            prost::encoding::encode_varint(entry_size as u64, &mut *metadata);
             if entry.entry_type != 0 {
                 prost::encoding::int32::encode(1, &entry.entry_type, &mut *metadata);
             }
@@ -2832,31 +2940,38 @@ impl Journal {
             if entry.sync_log {
                 prost::encoding::bool::encode(5, &entry.sync_log, &mut *metadata);
             }
-            if !entry.context.is_empty() {
+            if !context.is_empty() {
                 prost::encoding::encode_key(
                     6,
                     prost::encoding::WireType::LengthDelimited,
                     &mut *metadata,
                 );
-                prost::encoding::encode_varint(entry.context.len() as u64, &mut *metadata);
+                prost::encoding::encode_varint(context.len() as u64, &mut *metadata);
             }
             *field = Fields {
                 before_data: (before_data, before_data_end),
                 before_context: (before_context, metadata.len()),
+                context,
             };
         }
         let suffix_start = metadata.len();
-        prost::encoding::uint64::encode_packed(12, &self.permitted, &mut *metadata);
+        if compact.is_none() {
+            prost::encoding::uint64::encode_packed(12, &self.permitted, &mut *metadata);
+        }
         if batch.durable_commands {
             prost::encoding::bool::encode(16, &true, &mut *metadata);
         }
         if !batch.witness_identity.is_empty() {
             prost::encoding::bytes::encode(17, &batch.witness_identity, &mut *metadata);
         }
-        let size = entries.iter().try_fold(metadata.len(), |size, entry| {
-            size.checked_add(entry.data.len())
-                .and_then(|size| size.checked_add(entry.context.len()))
-        });
+        let size =
+            entries
+                .iter()
+                .zip(fields.iter())
+                .try_fold(metadata.len(), |size, (entry, field)| {
+                    size.checked_add(entry.data.len())
+                        .and_then(|size| size.checked_add(field.context.len()))
+                });
         let Some(size) = size else {
             return Err(storage_error("peer WAL record exceeds size bound"));
         };
@@ -2881,9 +2996,12 @@ impl Journal {
                 checksum,
                 &metadata[field.before_context.0..field.before_context.1],
             );
-            checksum = digest_extend(checksum, &entry.context);
+            checksum = digest_extend(checksum, field.context);
         }
         checksum = digest_extend(checksum, &metadata[suffix_start..]);
+        if let Some(configuration) = compact {
+            checksum = digest_extend(checksum, &configuration.to_be_bytes());
+        }
         let mut header = [0u8; 24];
         header[..4].copy_from_slice(self.magic());
         header[4..8].copy_from_slice(&(size as u32).to_be_bytes());
@@ -2895,7 +3013,7 @@ impl Journal {
                 &metadata[field.before_data.0..field.before_data.1],
                 entry.data.as_slice(),
                 &metadata[field.before_context.0..field.before_context.1],
-                entry.context.as_slice(),
+                field.context,
             ]
         });
         let tail: &[u8] = if self.chain { &[FRAME_END] } else { &[] };
@@ -3267,6 +3385,10 @@ impl DurablePeer {
             snapshot_wanted: Default::default(),
         };
         let mut journal = Journal::open(&options, &store, tuning.wal_zero_fill_bytes.unwrap_or(0))?;
+        if tuning.compact_command_records && store.witness_identity.is_none() {
+            journal.compact_configuration_digest =
+                Some(wal_configuration_digest(&options.voters, &store.permitted));
+        }
         let read_lease_fence = read_lease_fence::Fence::recover(&options.wal_path)?;
         journal.reserve_chunk = tuning.wal_preallocate_bytes.unwrap_or(0);
         let checkpoint = store.checkpoint.lock().unwrap().clone();
@@ -9030,6 +9152,83 @@ mod tests {
         std::fs::remove_file(path.with_extension("runtime.lock")).unwrap();
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn compact_command_records_restore_command_context_after_reopen() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let options = options(directory.path().join("peer.wal"));
+        let mut peer = DurablePeer::open_with_tuning(
+            options.clone(),
+            PeerTuning {
+                compact_command_records: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        peer.propose_with_options(
+            PeerProposalOptions {
+                durable_command: true,
+                ..Default::default()
+            },
+            b"compact command".to_vec(),
+        )
+        .unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        let index = peer.applied_index();
+        peer.propose(b"ordinary entry".to_vec()).unwrap();
+        peer.propose_with_options(
+            PeerProposalOptions {
+                durable_command: true,
+                ..Default::default()
+            },
+            b"mixed batch command".to_vec(),
+        )
+        .unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        assert_eq!(peer.applied_index(), index + 2);
+        let permitted = peer.store.permitted.clone();
+        drop(peer);
+
+        let wal = std::fs::read(&options.wal_path).unwrap();
+        let mut offset = 0;
+        let mut commands_written = 0;
+        while offset < wal.len() {
+            let size = u32::from_be_bytes(wal[offset + 4..offset + 8].try_into().unwrap()) as usize;
+            let payload = &wal[offset + 24..offset + 24 + size];
+            let record = WalBatch::decode(payload).unwrap();
+            if record.version == COMPACT_COMMAND_RECORD_VERSION {
+                commands_written += 1;
+                let expected = WalConfiguration::new(&options.voters, &permitted);
+                let wrong = WalConfiguration::new(&[42], &permitted);
+                assert!(record.matches_configuration(&expected, offset as u64));
+                let checksum =
+                    u64::from_be_bytes(wal[offset + 16..offset + 24].try_into().unwrap());
+                assert_eq!(wal_record_checksum(payload, &expected), checksum);
+                assert_ne!(wal_record_checksum(payload, &wrong), checksum);
+                assert!(Entry::decode(record.entries[0].clone())
+                    .unwrap()
+                    .context
+                    .is_empty());
+            }
+            offset += 24 + size;
+        }
+        assert_eq!(commands_written, 1);
+
+        let peer = DurablePeer::open(options).unwrap();
+        let mut reader = peer.capture_log_reader().unwrap();
+        reader.verify().unwrap();
+        let entries = reader.entries(index, index + 3, None).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(commands::is_command(&entries[0]));
+        assert!(!commands::is_command(&entries[1]));
+        assert!(commands::is_command(&entries[2]));
+        assert_eq!(entries[0].data, b"compact command");
+        assert_eq!(entries[1].data, b"ordinary entry");
+        assert_eq!(entries[2].data, b"mixed batch command");
+    }
+
     #[test]
     fn compact_watermark_replays_and_is_visible_to_every_log_reader() {
         let _fixture = PROCESS_FIXTURE.read().unwrap();

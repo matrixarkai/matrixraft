@@ -11,7 +11,7 @@ pub struct PeerProposalOptions {
     pub durable_command: bool,
 }
 
-const COMMAND_CONTEXT: &[u8] = b"matrixraft-command-v1";
+pub(super) const COMMAND_CONTEXT: &[u8] = b"matrixraft-command-v1";
 
 pub(super) fn is_command(entry: &Entry) -> bool {
     is_command_context(entry.entry_type, &entry.context)

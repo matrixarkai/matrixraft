@@ -24,8 +24,15 @@ impl EntryView {
     fn checked_decode(
         encoded: prost::bytes::Bytes,
         identity: &Option<Arc<witness_identity::Identity>>,
+        compact: bool,
     ) -> Result<Self, RaftError> {
-        let entry = Self::decode(encoded).map_err(storage_error)?;
+        let mut entry = Self::decode(encoded).map_err(storage_error)?;
+        if compact {
+            if entry.entry_type != EntryType::EntryNormal as i32 || !entry.context.is_empty() {
+                return Err(storage_error("invalid compact WAL command"));
+            }
+            entry.context = prost::bytes::Bytes::from_static(commands::COMMAND_CONTEXT);
+        }
         if !witness_wire::valid_entry_role(identity, entry.entry_type, &entry.data, &entry.context)
         {
             return Err(storage_error("invalid captured witness entry role"));
@@ -190,8 +197,7 @@ impl LogIndex {
 struct Identity<'a> {
     group: u64,
     node: u64,
-    voters: &'a [u64],
-    permitted: &'a [u64],
+    configuration: WalConfiguration<'a>,
     witness_identity: &'a Option<Arc<witness_identity::Identity>>,
 }
 
@@ -226,8 +232,7 @@ impl PeerLogReader {
         let identity = Identity {
             group: self.group,
             node: self.node,
-            voters: &self.voters,
-            permitted: &self.permitted,
+            configuration: WalConfiguration::new(&self.voters, &self.permitted),
             witness_identity: &self.witness_identity,
         };
         self.file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
@@ -245,7 +250,11 @@ impl PeerLogReader {
                 &mut validation,
             )?;
             for encoded in std::mem::take(&mut record.entries) {
-                EntryView::checked_decode(encoded, &self.witness_identity)?;
+                EntryView::checked_decode(
+                    encoded,
+                    &self.witness_identity,
+                    record.version == COMPACT_COMMAND_RECORD_VERSION,
+                )?;
             }
             drop(record);
             if !wire.is_empty() {
@@ -266,8 +275,7 @@ impl PeerLogReader {
         let identity = Identity {
             group: self.group,
             node: self.node,
-            voters: &self.voters,
-            permitted: &self.permitted,
+            configuration: WalConfiguration::new(&self.voters, &self.permitted),
             witness_identity: &self.witness_identity,
         };
         self.file.seek(SeekFrom::Start(0)).map_err(storage_error)?;
@@ -288,7 +296,11 @@ impl PeerLogReader {
                 &mut validation,
             )?;
             for (position, encoded) in std::mem::take(&mut record.entries).into_iter().enumerate() {
-                let entry = EntryView::checked_decode(encoded, &self.witness_identity)?;
+                let entry = EntryView::checked_decode(
+                    encoded,
+                    &self.witness_identity,
+                    record.version == COMPACT_COMMAND_RECORD_VERSION,
+                )?;
                 if position == 0 && !selected.is_empty() && highest_selected >= entry.index {
                     highest_selected = 0;
                     selected.retain(|old| {
@@ -352,8 +364,7 @@ impl PeerLogReader {
         let identity = Identity {
             group: self.group,
             node: self.node,
-            voters: &self.voters,
-            permitted: &self.permitted,
+            configuration: WalConfiguration::new(&self.voters, &self.permitted),
             witness_identity: &self.witness_identity,
         };
         self.file
@@ -375,7 +386,11 @@ impl PeerLogReader {
                 &mut validation,
             )?;
             for encoded in std::mem::take(&mut record.entries) {
-                EntryView::checked_decode(encoded, &self.witness_identity)?;
+                EntryView::checked_decode(
+                    encoded,
+                    &self.witness_identity,
+                    record.version == COMPACT_COMMAND_RECORD_VERSION,
+                )?;
             }
             drop(record);
             at += before - remaining;
@@ -474,19 +489,20 @@ impl PeerLogReader {
                 return Err(storage_error("captured peer log frame terminator damaged"));
             }
         }
-        if digest(bytes) != u64::from_be_bytes(header[16..24].try_into().unwrap()) {
+        if wal_record_checksum(bytes, &identity.configuration)
+            != u64::from_be_bytes(header[16..24].try_into().unwrap())
+        {
             return Err(storage_error("captured peer log payload checksum mismatch"));
         }
         let wire = std::mem::take(bytes).freeze();
         let record = WalBatch::decode(wire.clone()).map_err(storage_error)?;
         if !matches!(
             (record.version, record.snapshot.is_empty()),
-            (1, true) | (2, false) | (3, false) | (4, false)
+            (1 | COMPACT_COMMAND_RECORD_VERSION, true) | (2, false) | (3, false) | (4, false)
         ) || (record.version == 4) == record.payload_manifest.is_empty()
             || record.group != identity.group
             || record.node != identity.node
-            || record.voters != identity.voters
-            || record.permitted != identity.permitted
+            || !record.matches_configuration(&identity.configuration, offset)
             || !witness_identity::matches(identity.witness_identity, &record.witness_identity)
             || !exact_batch_encoding(&record, &wire, validation)
         {
@@ -503,8 +519,7 @@ impl PeerLogReader {
         let identity = Identity {
             group: self.group,
             node: self.node,
-            voters: &self.voters,
-            permitted: &self.permitted,
+            configuration: WalConfiguration::new(&self.voters, &self.permitted),
             witness_identity: &self.witness_identity,
         };
         self.file
@@ -529,7 +544,11 @@ impl PeerLogReader {
             let mut first = None;
             let mut count = 0u64;
             for encoded in std::mem::take(&mut record.entries) {
-                let entry = EntryView::checked_decode(encoded, &self.witness_identity)?;
+                let entry = EntryView::checked_decode(
+                    encoded,
+                    &self.witness_identity,
+                    record.version == COMPACT_COMMAND_RECORD_VERSION,
+                )?;
                 match first {
                     None => first = Some(entry.index),
                     Some(start) if entry.index == start + count => {}
@@ -586,8 +605,7 @@ impl PeerLogReader {
         let identity = Identity {
             group: self.group,
             node: self.node,
-            voters: &self.voters,
-            permitted: &self.permitted,
+            configuration: WalConfiguration::new(&self.voters, &self.permitted),
             witness_identity: &self.witness_identity,
         };
         let mut selected: Vec<Entry> = Vec::new();
@@ -609,7 +627,11 @@ impl PeerLogReader {
                 &mut validation,
             )?;
             for encoded in std::mem::take(&mut record.entries) {
-                let entry = EntryView::checked_decode(encoded, &self.witness_identity)?;
+                let entry = EntryView::checked_decode(
+                    encoded,
+                    &self.witness_identity,
+                    record.version == COMPACT_COMMAND_RECORD_VERSION,
+                )?;
                 if entry.index < segment.start
                     || entry.index > segment.end
                     || entry.index < low
