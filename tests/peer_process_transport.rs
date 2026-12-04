@@ -2628,17 +2628,10 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
     let defer_commit = std::env::var_os("MATRIXRAFT_BENCH_DEFER_COMMIT_BROADCAST").is_some();
     let tick_ms = election_tick_millis();
     let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
-    let mut state = 0x6a09_e667_f3bc_c909_u64;
+    let mut fill_payload = benchmark_payload_filler(random_payloads);
     let mut payload = |value| {
-        let mut bytes = vec![value; payload_bytes];
-        if random_payloads {
-            for chunk in bytes.chunks_mut(8) {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
-            }
-        }
+        let mut bytes = vec![0; payload_bytes];
+        fill_payload(&mut bytes, value);
         bytes
     };
     let mut expected = Vec::with_capacity(513);
@@ -2995,6 +2988,22 @@ fn run_write_failover_measurements(count: u64, payload_bytes: usize) {
 #[ignore = "run explicitly to measure a matched single-key write workload"]
 fn three_voter_single_key_write_measurements() {
     run_durable_batch(3, 4096, 256, 1, false, false);
+}
+
+fn benchmark_payload_filler(random: bool) -> impl FnMut(&mut [u8], u8) {
+    let mut state = 0x6a09_e667_f3bc_c909_u64;
+    move |bytes, value| {
+        if random {
+            for chunk in bytes.chunks_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+            }
+        } else {
+            bytes.fill(value);
+        }
+    }
 }
 
 fn benchmark_payload_bytes(default_bytes: usize) -> usize {
@@ -3662,6 +3671,8 @@ fn five_voter_leader_transfer_measurements() {
             .expect("MATRIXRAFT_BENCH_TRANSFER_ROUNDS must be between 1 and 256")
     });
     let payload_bytes = benchmark_payload_bytes(64);
+    let random_payloads = std::env::var_os("MATRIXRAFT_BENCH_RANDOM_PAYLOADS").is_some();
+    let mut fill_payload = benchmark_payload_filler(random_payloads);
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
     let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
     let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
@@ -3702,7 +3713,11 @@ fn five_voter_leader_transfer_measurements() {
         }
         let offset = round * 9;
         let writes: Vec<_> = (offset..offset + 8)
-            .map(|entry| vec![entry as u8; payload_bytes])
+            .map(|entry| {
+                let mut bytes = vec![0; payload_bytes];
+                fill_payload(&mut bytes, entry as u8);
+                bytes
+            })
             .collect();
         let write_width = if serial_writes { 1 } else { writes.len() };
         for entries in writes.chunks(write_width) {
@@ -3718,7 +3733,7 @@ fn five_voter_leader_transfer_measurements() {
                 voters[former].connection.borrow_mut().take();
             }
         }
-        probe[0].fill((offset + 8) as u8);
+        fill_payload(&mut probe[0], (offset + 8) as u8);
         let started = Instant::now();
         let mut early_ack = None;
         let mut handoff = voters[leader].request(Request::TransferLeader {
@@ -3832,7 +3847,7 @@ fn five_voter_leader_transfer_measurements() {
         transfers[(transfers.len() * 99).div_ceil(100) - 1];
     let median = transfers[(transfers.len() - 1) / 2].0;
     println!(
-        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe} serial_writes={serial_writes} payload_bytes={payload_bytes}",
+        "transfers={} verified_writes={} transfer_p99_us={} transfer_p50_us={} transfer_raft_packets={transfer_packets} transfer_raft_bytes={transfer_bytes} target_drives={target_drives} early_probe={early_probe} serial_writes={serial_writes} payload_bytes={payload_bytes} random_payloads={random_payloads}",
         transfers.len(),
         expected.len(),
         total.as_micros(),
