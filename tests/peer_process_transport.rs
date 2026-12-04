@@ -811,6 +811,13 @@ fn peer_transport_child() {
             .ok()
             .map(|value| value.parse().unwrap());
         let tick_ms = election_tick_millis() as usize;
+        let heartbeat_ms = std::env::var("MATRIXRAFT_BENCH_HEARTBEAT_MS").map_or(200, |value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|&period| (tick_ms..=500).contains(&period) && period.is_multiple_of(tick_ms))
+                .expect("MATRIXRAFT_BENCH_HEARTBEAT_MS must be a whole tick between one tick and 500 ms")
+        });
         let tuning = PeerTuning {
             election_tick: 1000 / tick_ms,
             // Each benchmark worker exchanges one request at a time.
@@ -831,7 +838,7 @@ fn peer_transport_child() {
                 },
             ),
             max_pending_reads: benchmark_read_width(),
-            heartbeat_tick: 200 / tick_ms,
+            heartbeat_tick: heartbeat_ms / tick_ms,
             wal_preallocate_bytes,
             wal_zero_fill_bytes,
             compact_commit_watermarks: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_WATERMARKS")
