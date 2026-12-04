@@ -344,9 +344,12 @@ fn configure_stream(stream: &TcpStream) {
 fn next_ready_connection(
     listener: &TcpListener,
     idle: &mut Vec<TcpStream>,
-    mut on_idle: impl FnMut(),
+    mut poll_pending_reply: impl FnMut() -> Option<TcpStream>,
 ) -> TcpStream {
     loop {
+        if let Some(stream) = poll_pending_reply() {
+            idle.push(stream);
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 configure_stream(&stream);
@@ -373,7 +376,6 @@ fn next_ready_connection(
                 Err(error) => panic!("peek voter connection: {error}"),
             }
         }
-        on_idle();
         std::thread::sleep(Duration::from_micros(100));
     }
 }
@@ -912,7 +914,11 @@ fn peer_transport_child() {
         || std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
     let poll_checkpoint_on_idle =
         std::env::var_os("MATRIXRAFT_BENCH_POLL_SNAPSHOT_FINALIZATION").is_some();
+    let wait_for_checkpoint_reply =
+        std::env::var_os("MATRIXRAFT_BENCH_WAIT_FOR_CHECKPOINT_REPLY").is_some();
     assert!(!poll_checkpoint_on_idle || persistent);
+    assert!(!wait_for_checkpoint_reply || poll_checkpoint_on_idle);
+    let mut deferred_checkpoint_reply: Option<(TcpStream, PacketReply)> = None;
     let mut idle = Vec::new();
     let mut pending_checkpoint_packets = Vec::new();
     let mut last_checkpoint_poll = Instant::now();
@@ -931,6 +937,21 @@ fn peer_transport_child() {
                         &mut snapshot_restores,
                     ));
                 }
+                if peer.checkpoint_receive_pending() {
+                    return None;
+                }
+                let (mut stream, mut reply) = deferred_checkpoint_reply.take()?;
+                reply.packets.extend(
+                    pending_checkpoint_packets
+                        .drain(..)
+                        .map(|(destination, bytes)| TransportPacket { destination, bytes }),
+                );
+                let bytes = prost::Message::encode_to_vec(&reply);
+                if write_frame(&mut stream, None, &bytes).is_err() {
+                    return None;
+                }
+                stream.set_nonblocking(true).unwrap();
+                Some(stream)
             })
         } else {
             let (stream, _) = listener.accept().unwrap();
@@ -994,6 +1015,11 @@ fn peer_transport_child() {
             } else {
                 serde_json::from_slice(&frame).unwrap()
             };
+            let can_defer_checkpoint_reply = wait_for_checkpoint_reply
+                && binary
+                && matches!(&request, Request::Step(_))
+                && !peer.checkpoint_receive_pending()
+                && deferred_checkpoint_reply.is_none();
             let inspect_range = match &request {
                 Request::InspectRange { start, end } => Some(*start..*end),
                 _ => None,
@@ -1265,7 +1291,13 @@ fn peer_transport_child() {
             } else {
                 collect_ready(&mut peer, &mut applied, &mut snapshot_restores)
             };
-            if !inspect_count && !pending_checkpoint_packets.is_empty() {
+            if deferred_checkpoint_reply.is_some() && !peer.checkpoint_receive_pending() {
+                pending_checkpoint_packets.append(&mut packets);
+            }
+            if !inspect_count
+                && deferred_checkpoint_reply.is_none()
+                && !pending_checkpoint_packets.is_empty()
+            {
                 pending_checkpoint_packets.append(&mut packets);
                 packets = std::mem::take(&mut pending_checkpoint_packets);
             }
@@ -1545,6 +1577,12 @@ fn peer_transport_child() {
                     ready_started_unix_us,
                     tick_leader: direct_tick && peer.is_leader(),
                 };
+                if can_defer_checkpoint_reply && peer.checkpoint_receive_pending() {
+                    // Preserve request order on this connection while the
+                    // listener keeps serving the other voters.
+                    deferred_checkpoint_reply = Some((stream, reply));
+                    break;
+                }
                 send_frame(&mut stream, None, &prost::Message::encode_to_vec(&reply));
                 continue;
             }
