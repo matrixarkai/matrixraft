@@ -814,11 +814,22 @@ fn peer_transport_child() {
         let tuning = PeerTuning {
             election_tick: 1000 / tick_ms,
             // Each benchmark worker exchanges one request at a time.
-            max_inflight_msgs: if overlap_write_replies {
-                1
-            } else {
-                PeerTuning::default().max_inflight_msgs
-            },
+            max_inflight_msgs: std::env::var("MATRIXRAFT_BENCH_MAX_INFLIGHT_MESSAGES").map_or_else(
+                |_| {
+                    if overlap_write_replies {
+                        1
+                    } else {
+                        PeerTuning::default().max_inflight_msgs
+                    }
+                },
+                |value| {
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|&limit| limit > 0)
+                        .expect("MATRIXRAFT_BENCH_MAX_INFLIGHT_MESSAGES must be positive")
+                },
+            ),
             max_pending_reads: benchmark_read_width(),
             heartbeat_tick: 200 / tick_ms,
             wal_preallocate_bytes,
