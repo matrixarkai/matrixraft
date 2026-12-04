@@ -3640,10 +3640,24 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
         restore.promotion_after_restore_us.unwrap(),
         restore.promotion_applied_unix_us.unwrap(),
     );
-    let payload = payload(value_count);
     deliver(
         &voters,
-        voters[0].request(Request::Propose(payload.clone())).packets,
+        voters[0]
+            .request(Request::TransferLeader {
+                target: learner_id,
+                direct: false,
+            })
+            .packets,
+    );
+    let learner = &voters[learner_index];
+    assert!(inspect_metadata(learner).membership.unwrap().leader);
+    let payload = payload(value_count);
+    assert!(voters[0]
+        .try_direct_write(std::slice::from_ref(&payload), false)
+        .is_none());
+    deliver(
+        &voters,
+        learner.request(Request::Propose(payload.clone())).packets,
     );
     expected.push(payload);
     drop(voters);
