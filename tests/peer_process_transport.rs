@@ -2202,6 +2202,14 @@ mod shared_processes {
         std::env::var_os("MATRIXRAFT_BENCH_REPLAYABLE_QUORUM_WRITES").is_none()
     }
 
+    fn follower_command_window() -> Duration {
+        std::env::var("MATRIXRAFT_BENCH_FOLLOWER_COMMAND_WINDOW_MS")
+            .ok()
+            .map_or(Duration::ZERO, |milliseconds| {
+                Duration::from_millis(milliseconds.parse().expect("invalid follower window"))
+            })
+    }
+
     #[test]
     #[ignore = "subprocess entry point for shared WAL TCP test"]
     fn child() {
@@ -2224,6 +2232,7 @@ mod shared_processes {
                 .is_some(),
             compact_command_records: std::env::var_os("MATRIXRAFT_BENCH_COMPACT_COMMAND_RECORDS")
                 .is_some(),
+            follower_command_sync_window: follower_command_window(),
             ..Default::default()
         };
         let mut peers = [1, 2].map(|group| {
@@ -2724,8 +2733,28 @@ mod shared_processes {
             traffic.packets += exchange.packets;
             traffic.encoded_bytes += exchange.encoded_bytes;
         }
+        let follower_window = follower_command_window();
+        if !follower_window.is_zero() {
+            assert!(durable_commands, "follower batching needs durable commands");
+            if direct {
+                let _: GroupReply = voters[0].exchange(GroupRequest::CloseDirectConnections);
+            }
+            let started = Instant::now();
+            std::thread::sleep(follower_window);
+            let pending_counts = std::array::from_fn(|group| expected[group].len());
+            for voter in voters.iter().skip(1) {
+                let reply: GroupReply = voter.exchange(GroupRequest::Tick);
+                assert_eq!(reply.applied_counts, pending_counts);
+                assert!(reply.packets.is_empty());
+            }
+            println!(
+                "follower_commit_window_ms={} final_follower_drain_us={}",
+                follower_window.as_millis(),
+                started.elapsed().as_micros(),
+            );
+        }
         report_benchmark_boundary("workload", "end");
-        if direct {
+        if direct && follower_window.is_zero() {
             let _: GroupReply = voters[0].exchange(GroupRequest::CloseDirectConnections);
         }
         if process_allocations {
@@ -2762,7 +2791,13 @@ mod shared_processes {
                 reply.allocations.requested_bytes - initial.allocations.requested_bytes;
         }
         assert_eq!(leader_barriers, leader_barrier_budget);
-        assert_eq!(total_barriers, count * leader_barrier_budget);
+        if follower_window.is_zero() {
+            assert_eq!(total_barriers, count * leader_barrier_budget);
+        } else {
+            let append_barriers = leader_barrier_budget / barriers_per_append;
+            let minimum = leader_barrier_budget + (count - 1) * append_barriers;
+            assert!((minimum..=count * leader_barrier_budget).contains(&total_barriers));
+        }
         latencies.sort_unstable();
         proposal_latencies.sort_unstable();
         leader_apply_latencies.sort_unstable();
@@ -2813,9 +2848,16 @@ mod shared_processes {
         }
         let proposed: GroupReply = recovered[1].exchange(GroupRequest::Propose(payloads.map(Some)));
         pump(&mut recovered, proposed.packets, None);
-        for voter in &recovered {
+        if !follower_window.is_zero() {
+            std::thread::sleep(follower_window);
+        }
+        for (index, voter) in recovered.iter().enumerate() {
             let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
-            assert_eq!(reply.applied, expected);
+            assert!(
+                reply.applied == expected,
+                "voter {} missed a post-restart write",
+                index + 1
+            );
         }
         recovered[1].stop();
         // Keep one candidate eligible so the two groups can elect the same
@@ -2849,10 +2891,17 @@ mod shared_processes {
         }
         let proposed: GroupReply = recovered[2].exchange(GroupRequest::Propose(payloads.map(Some)));
         pump(&mut recovered, proposed.packets, Some(2));
+        if !follower_window.is_zero() {
+            std::thread::sleep(follower_window);
+        }
         for (index, voter) in recovered.iter().enumerate() {
             if index != 1 {
                 let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
-                assert_eq!(reply.applied, expected);
+                assert!(
+                    reply.applied == expected,
+                    "voter {} missed a post-failover write",
+                    index + 1
+                );
             }
         }
         recovered[1] = start_voter(2);
@@ -2864,9 +2913,16 @@ mod shared_processes {
             let heartbeat: GroupReply = recovered[2].exchange(GroupRequest::Tick);
             pump(&mut recovered, heartbeat.packets, None);
         }
-        for voter in &recovered {
+        if !follower_window.is_zero() {
+            std::thread::sleep(follower_window);
+        }
+        for (index, voter) in recovered.iter().enumerate() {
             let reply: GroupReply = voter.exchange(GroupRequest::Inspect);
-            assert_eq!(reply.applied, expected);
+            assert!(
+                reply.applied == expected,
+                "voter {} missed a catch-up write",
+                index + 1
+            );
         }
         (wal_bytes, traffic.packets, traffic.encoded_bytes)
     }
