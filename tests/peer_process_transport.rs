@@ -2161,6 +2161,7 @@ mod shared_processes {
         let mut traffic = ReplicationTraffic::default();
         let mut leader_barrier_budget = 0;
         let mut paired_rounds = 0;
+        report_benchmark_boundary("workload", "start");
         for round in 0..rounds {
             let paired = secondary_every.is_some_and(|interval| (round + 1) % interval == 0);
             paired_rounds += usize::from(paired);
@@ -2187,6 +2188,7 @@ mod shared_processes {
             traffic.packets += exchange.packets;
             traffic.encoded_bytes += exchange.encoded_bytes;
         }
+        report_benchmark_boundary("workload", "end");
         let mut wal_bytes = 0;
         let mut total_barriers = 0;
         let mut leader_barriers = 0;
