@@ -3644,23 +3644,6 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
             assert_eq!(reply.applied, chunk);
         }
     };
-    let add_started = Instant::now();
-    deliver_excluding(
-        &voters,
-        voters[0]
-            .request(Request::AddAutomaticLearner(learner_id))
-            .packets,
-        Some(learner_id),
-    );
-    let membership = inspect_metadata(&voters[0]).membership.unwrap();
-    assert_eq!(membership.voters, final_voters[..learner_index]);
-    assert_eq!(membership.learners, [learner_id]);
-    let checkpoint = voters[0].request(Request::CreateCheckpoint {
-        compress,
-        file_backed: true,
-    });
-    let checkpoint_bytes = checkpoint.checkpoint_bytes.unwrap();
-    deliver_excluding(&voters, checkpoint.packets, Some(learner_id));
     voters.push(start(learner_id));
     let allocation_paths = std::env::var_os("MATRIXRAFT_BENCH_ALLOC_PRELOAD").map(|_| {
         (1..=learner_id)
@@ -3681,6 +3664,24 @@ fn run_learner_promotion_measurements(initial_voters: u64) {
     let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some();
     assert!(!persistent || direct);
     report_benchmark_boundary("learner", "start");
+    let add_started = Instant::now();
+    deliver_excluding(
+        &voters,
+        voters[0]
+            .request(Request::AddAutomaticLearner(learner_id))
+            .packets,
+        Some(learner_id),
+    );
+    let membership = inspect_metadata(&voters[0]).membership.unwrap();
+    assert_eq!(membership.voters, final_voters[..learner_index]);
+    assert_eq!(membership.learners, [learner_id]);
+    // Include the learner membership in the checkpoint and its creation in the measurement.
+    let checkpoint = voters[0].request(Request::CreateCheckpoint {
+        compress,
+        file_backed: true,
+    });
+    let checkpoint_bytes = checkpoint.checkpoint_bytes.unwrap();
+    deliver_excluding(&voters, checkpoint.packets, Some(learner_id));
     let started = Instant::now();
     let mut catchup = ReplicationTraffic::default();
     let promoted = (0..100).any(|_| {
