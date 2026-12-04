@@ -535,36 +535,40 @@ impl EarlyReplication {
             }));
             send.insert(to, dispatch);
         }
-        let pending = Arc::new(AtomicUsize::new(0));
-        let sink_pending = Arc::clone(&pending);
-        let sink_send = send.clone();
-        if early {
-            let sink: matrixraft::peer_runtime::EarlyPacketSink = Box::new(move |packets| {
-                for packet in packets {
-                    if Some(packet.to) == unavailable {
-                        continue;
-                    }
-                    sink_send[&packet.to]
-                        .send(packet)
-                        .map_err(|error| matrixraft::RaftError::Transport(error.to_string()))?;
-                    sink_pending.fetch_add(1, Ordering::Relaxed);
-                }
-                Ok(())
-            });
-            if std::env::var_os("MATRIXRAFT_BENCH_EARLY_QUORUM_ONLY").is_some() {
-                peer.set_early_packet_sink_for_voters(
-                    sink,
-                    send.keys().copied().take(count as usize / 2),
-                );
-            } else {
-                peer.set_early_packet_sink(Some(sink));
-            }
-        }
-        Self {
+        let replication = Self {
             send,
             receive,
-            pending,
+            pending: Arc::new(AtomicUsize::new(0)),
             workers,
+        };
+        if early {
+            replication.install_sink(peer, count, unavailable);
+        }
+        replication
+    }
+
+    fn install_sink(&self, peer: &mut DurablePeer, count: u64, unavailable: Option<u64>) {
+        let sink_pending = Arc::clone(&self.pending);
+        let sink_send = self.send.clone();
+        let sink: matrixraft::peer_runtime::EarlyPacketSink = Box::new(move |packets| {
+            for packet in packets {
+                if Some(packet.to) == unavailable {
+                    continue;
+                }
+                sink_send[&packet.to]
+                    .send(packet)
+                    .map_err(|error| matrixraft::RaftError::Transport(error.to_string()))?;
+                sink_pending.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        if std::env::var_os("MATRIXRAFT_BENCH_EARLY_QUORUM_ONLY").is_some() {
+            peer.set_early_packet_sink_for_voters(
+                sink,
+                self.send.keys().copied().take(count as usize / 2),
+            );
+        } else {
+            peer.set_early_packet_sink(Some(sink));
         }
     }
 
@@ -708,8 +712,10 @@ fn peer_transport_child() {
     let mut unavailable = None;
     let lease_http = std::env::var_os("MATRIXRAFT_BENCH_LEASE_HTTP").is_some();
     let fresh_http = std::env::var_os("MATRIXRAFT_BENCH_HTTP_FRESH_READS").is_some();
+    let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
     let mut frame = Vec::new();
-    let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some();
+    let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_LEARNER_TCP").is_some()
+        || std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
     let mut idle = Vec::new();
     listener.set_nonblocking(persistent).unwrap();
     loop {
@@ -814,8 +820,14 @@ fn peer_transport_child() {
                 send_frame(&mut stream, Some(WRITE_NOT_LEADER), &[]);
                 continue;
             }
+            let controller_handoff = early_send
+                && early.is_some()
+                && matches!(&request, Request::TransferLeader { direct: false, .. });
+            if controller_handoff {
+                // Return the handoff packet to the controller while keeping voter links open.
+                peer.set_early_packet_sink(None);
+            }
             if direct && early.is_none() {
-                let early_send = std::env::var_os("MATRIXRAFT_BENCH_EARLY_SEND").is_some();
                 let deferred_parallel =
                     std::env::var_os("MATRIXRAFT_BENCH_DEFERRED_PARALLEL").is_some();
                 if early_send || deferred_parallel || fresh_http {
@@ -1023,6 +1035,12 @@ fn peer_transport_child() {
             };
             let ready_started = direct.then(Instant::now);
             let mut packets = collect_ready(&mut peer, &mut applied, &mut snapshot_restores);
+            if controller_handoff {
+                early
+                    .as_ref()
+                    .unwrap()
+                    .install_sink(&mut peer, count, unavailable);
+            }
             packets.extend(lease_requests);
             let ready_finished = direct.then(Instant::now);
             let mut post_ready_us = 0;
@@ -3645,6 +3663,11 @@ fn five_voter_leader_transfer_measurements() {
     });
     let target_drives = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_TARGET_DRIVES").is_some();
     let early_probe = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_EARLY_PROBE").is_some();
+    let persistent = std::env::var_os("MATRIXRAFT_BENCH_PERSISTENT_TRANSFER_TCP").is_some();
+    assert!(
+        !persistent || target_drives,
+        "persistent transfers require a target driver"
+    );
     let serial_writes = std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_SERIAL_WRITES").is_some();
     assert!(!early_probe || target_drives);
     let root = tempfile::tempdir().unwrap();
@@ -3685,7 +3708,7 @@ fn five_voter_leader_transfer_measurements() {
         }
         expected.extend(writes);
         let target = (leader + 1) % voters.len();
-        if target_drives {
+        if target_drives && !persistent {
             voters[leader].request(Request::CloseDirectPeers);
             if round > 0 {
                 let former = (leader + voters.len() - 1) % voters.len();
@@ -3707,7 +3730,9 @@ fn five_voter_leader_transfer_measurements() {
             transfer_bytes += packet.len();
             // The preceding writes caught the target up. Give it the handoff
             // message and let it drive the election on its own connections.
-            voters[leader].connection.borrow_mut().take();
+            if !persistent {
+                voters[leader].connection.borrow_mut().take();
+            }
             if early_probe {
                 let before_drive = started.elapsed();
                 let (acknowledged, reply) =
@@ -3729,9 +3754,11 @@ fn five_voter_leader_transfer_measurements() {
         if !target_drives {
             voters[leader].request(Request::CloseDirectPeers);
         }
-        for (index, voter) in voters.iter().enumerate() {
-            if index != target {
-                voter.connection.borrow_mut().take();
+        if !persistent {
+            for (index, voter) in voters.iter().enumerate() {
+                if index != target {
+                    voter.connection.borrow_mut().take();
+                }
             }
         }
         voters[target].with_connection(|_| ());
@@ -3759,7 +3786,9 @@ fn five_voter_leader_transfer_measurements() {
         ));
         // Keep target links for the next write set. Check the former leader
         // before the next handoff, after releasing those links.
-        if !target_drives || round + 1 == rounds {
+        if persistent {
+            assert!(voters[leader].try_direct_write(&probe, false).is_none());
+        } else if !target_drives || round + 1 == rounds {
             voters[target].request(Request::CloseDirectPeers);
             assert!(voters[leader].try_direct_write(&probe, false).is_none());
         }
