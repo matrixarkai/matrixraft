@@ -25,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -193,6 +194,10 @@ pub struct PeerTuning {
     /// Store the command marker once per all-command WAL record.
     /// Enable after all readers support compact command records.
     pub compact_command_records: bool,
+    /// How long synchronous follower application can wait for an append to
+    /// sync a command's commit position. The host must continue polling Ready.
+    /// Zero syncs immediately.
+    pub follower_command_sync_window: Duration,
     /// Optional bounded waiting window for out-of-order follower appends.
     /// None retains immediate core processing and rejection of missing prefixes.
     pub append_reorder: Option<AppendReorderTuning>,
@@ -238,6 +243,7 @@ impl Default for PeerTuning {
             compact_commit_watermarks: false,
             short_commit_watermarks: false,
             compact_command_records: false,
+            follower_command_sync_window: Duration::ZERO,
             append_reorder: None,
             max_inflight_apply_tasks: None,
             startup_election_delay: None,
@@ -3150,6 +3156,8 @@ pub struct DurablePeer {
     campaign_receipts: Option<Box<campaign_receipts::Tracker>>,
     replica_contacts: Option<Box<replica_retention::Window>>,
     command_commit_synced: u64,
+    follower_command_sync_window: Duration,
+    deferred_follower_commit: Option<(u64, Instant)>,
     witness_commit: Option<Box<witness::CommitPolicy>>,
 }
 impl Drop for DurablePeer {
@@ -3465,6 +3473,8 @@ impl DurablePeer {
             short_commit_watermarks: tuning.short_commit_watermarks,
             pending_apply: config.applied,
             command_commit_synced: commit,
+            follower_command_sync_window: tuning.follower_command_sync_window,
+            deferred_follower_commit: None,
             application_fetch_bytes: tuning.application_read_budget(),
             early_sink: None,
             early_voters: None,
@@ -5192,7 +5202,9 @@ impl DurablePeer {
                 || (!self.deferred_reads.is_empty()
                     && self.is_leader()
                     && self.raw.raft.commit_to_current_term())
-                || (self.apply_pipeline.is_none() && self.pending_apply > self.applied_index())
+                || (self.apply_pipeline.is_none()
+                    && self.pending_apply > self.applied_index()
+                    && !self.waiting_for_follower_commit_sync())
                 || self.apply_pipeline.as_ref().is_some_and(|pipeline| {
                     pipeline.dirty()
                         || (self.pending_restore.is_none()
@@ -5519,6 +5531,22 @@ impl DurablePeer {
         }
         Ok(())
     }
+    fn can_defer_follower_commit_sync(&self) -> bool {
+        !self.follower_command_sync_window.is_zero()
+            && self.raw.raft.state == StateRole::Follower
+            && self.drain_through.is_none()
+    }
+
+    fn waiting_for_follower_commit_sync(&self) -> bool {
+        self.can_defer_follower_commit_sync()
+            && self
+                .deferred_follower_commit
+                .is_some_and(|(commit, start)| {
+                    self.command_commit_synced < commit
+                        && start.elapsed() < self.follower_command_sync_window
+                })
+    }
+
     async fn apply_waiting(
         &mut self,
         entries: Vec<Entry>,
@@ -5530,6 +5558,15 @@ impl DurablePeer {
         }
         if self.pending_apply <= self.applied_index() {
             return Ok(false);
+        }
+        if self.waiting_for_follower_commit_sync() {
+            return Ok(true);
+        }
+        if self
+            .deferred_follower_commit
+            .is_some_and(|(commit, _)| self.command_commit_synced >= commit)
+        {
+            self.deferred_follower_commit = None;
         }
         let low = self.applied_index() + 1;
         // Deferred work retains only its upper index, not a second payload queue.
@@ -5562,6 +5599,12 @@ impl DurablePeer {
                 .position(|entry| entry.entry_type != EntryType::EntryNormal as i32)
                 .map_or(entries.len(), |length| offset + length);
             if let Some(commit) = self.application_command_commit(&entries[offset..end])? {
+                if self.deferred_follower_commit.take().is_none()
+                    && self.can_defer_follower_commit_sync()
+                {
+                    self.deferred_follower_commit = Some((commit, Instant::now()));
+                    return Ok(true);
+                }
                 self.sync_ready_wal(barrier).await?;
                 self.command_commit_synced = commit;
             }
@@ -7734,6 +7777,94 @@ mod tests {
         assert_eq!(std::fs::read(&config.wal_path).unwrap(), before);
         drop(peer);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn follower_command_commit_uses_next_append_or_its_own_barrier() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let window = Duration::from_secs(10);
+        let step = |peer: &mut DurablePeer, message: Message| {
+            let version = if message.entries.iter().any(commands::is_command) {
+                7
+            } else {
+                1
+            };
+            peer.step(&encode_envelope(version, 1, &message).unwrap())
+                .unwrap();
+        };
+        let append = |index, commit| Message {
+            from: 1,
+            to: 2,
+            term: 2,
+            index: index - 1,
+            log_term: if index == 1 { 0 } else { 2 },
+            commit,
+            msg_type: MessageType::MsgAppend as i32,
+            entries: vec![Entry {
+                term: 2,
+                index,
+                context: PeerProposalOptions {
+                    durable_command: true,
+                    ..Default::default()
+                }
+                .context(),
+                data: vec![index as u8],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for next_append in [false, true] {
+            let config = PeerOptions {
+                group_id: 1,
+                node_id: 2,
+                voters: vec![1, 2, 3],
+                wal_path: root.path().join(format!("follower-{next_append}.wal")),
+            };
+            let mut peer = DurablePeer::open_with_tuning(
+                config,
+                PeerTuning {
+                    follower_command_sync_window: window,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            step(&mut peer, append(1, 0));
+            peer.process_ready(|_, _| panic!("uncommitted command applied"))
+                .unwrap();
+            let barriers = peer.persisted_wal_barriers().unwrap();
+            step(
+                &mut peer,
+                Message {
+                    from: 1,
+                    to: 2,
+                    term: 2,
+                    commit: 1,
+                    msg_type: MessageType::MsgHeartbeat as i32,
+                    ..Default::default()
+                },
+            );
+            peer.process_ready(|_, _| panic!("command applied before the barrier"))
+                .unwrap();
+            assert_eq!(peer.persisted_wal_barriers().unwrap(), barriers);
+            assert!(!peer.has_ready());
+
+            if next_append {
+                step(&mut peer, append(2, 1));
+            } else {
+                peer.deferred_follower_commit.as_mut().unwrap().1 -= window;
+            }
+            assert!(peer.has_ready());
+            let mut applied = Vec::new();
+            peer.process_ready(|id, data| {
+                applied.push((id.index, data.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(applied, [(1, vec![1])]);
+            assert_eq!(peer.persisted_wal_barriers().unwrap(), barriers + 1);
+            assert_eq!(peer.command_commit_synced, 1);
+        }
     }
 
     #[test]
