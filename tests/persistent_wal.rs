@@ -783,6 +783,26 @@ fn a_batch_pays_for_one_fsync_not_one_per_record() {
     fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn durable_batch_recovers_entries_across_a_segment_roll() {
+    let dir = temp_wal_dir("group-commit-roll");
+    let mut options = group_commit_options(dir.clone());
+    options.max_records_per_segment = 2;
+    let mut wal = PersistentRaftWal::open(options.clone()).expect("open");
+    let batch: Vec<_> = (1..=3).map(|index| growing_wal_record(index, 3)).collect();
+    let reports = wal.append_batch(batch.clone()).expect("append across segments");
+    assert!(reports[2].segment_rolled);
+    drop(wal);
+
+    let mut wal = PersistentRaftWal::open(options).expect("reopen");
+    let report = wal.recover().expect("recover");
+    assert!(!report.truncated_corrupt_tail);
+    assert_eq!(report.surviving_records, 3);
+    assert_eq!(report.recovered.unwrap().entries, batch[2].entries);
+    drop(wal);
+    fs::remove_dir_all(dir).expect("remove WAL");
+}
+
 /// `latest_record` is the cheap form of `records().last()`, and has to be the
 /// same record. It folds once instead of building a whole-log record per stored
 /// record, which is what makes `records` quadratic.

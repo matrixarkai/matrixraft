@@ -341,6 +341,8 @@ pub struct PersistentRaftWal {
     _directory_lock: File,
     next_segment_id: u64,
     truncated_corrupt_tail: bool,
+    /// Reopening a segment cannot establish which bytes its previous writer synced.
+    active_segment_needs_sync: bool,
     /// Counters and test controls do not cost every untouched group their full
     /// width. `None` represents the documented defaults and zero activity,
     /// trimming 64 bytes from each idle WAL while keeping the active shape
@@ -549,6 +551,7 @@ impl PersistentRaftWal {
             _directory_lock: directory_lock,
             next_segment_id,
             truncated_corrupt_tail,
+            active_segment_needs_sync: true,
             activity: None,
             expected_active_len: None,
             active_covered: None,
@@ -744,6 +747,7 @@ impl PersistentRaftWal {
         self.open_active_segment()?
             .sync_data()
             .map_err(|err| RaftError::Storage(format!("failed to fsync WAL record: {err}")))?;
+        self.active_segment_needs_sync = false;
         let elapsed_ms: u64 = started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
         let state = self.activity_mut();
         state.fsync_count += 1;
@@ -995,6 +999,7 @@ impl PersistentRaftWal {
                 segment_rolled = true;
             }
 
+            self.active_segment_needs_sync = true;
             self.open_active_segment()?
                 .write_all(encoded)
                 .map_err(|err| RaftError::Storage(format!("failed to append WAL record: {err}")))?;
@@ -1078,6 +1083,7 @@ impl PersistentRaftWal {
         self.active_segment = Some(open_segment_for_append(&self.options.dir, active_id)?);
         self.last_segment_use = None;
         self.expected_active_len = None;
+        self.active_segment_needs_sync = true;
         self.next_segment_id = active_id + 1;
         self.active_covered = self.covered_from_segments();
         self.release_segment_records();
@@ -1438,6 +1444,7 @@ impl PersistentRaftWal {
         torn.extend_from_slice(&4096u32.to_le_bytes());
         torn.extend_from_slice(&0u32.to_le_bytes());
         torn.extend_from_slice(b"not a whole frame");
+        self.active_segment_needs_sync = true;
         let active_segment = self.open_active_segment()?;
         active_segment
             .seek(SeekFrom::End(0))
@@ -1448,17 +1455,13 @@ impl PersistentRaftWal {
     }
 
     fn roll_segment(&mut self) -> Result<(), RaftError> {
-        if let Some(segment) = self.segments.last_mut() {
-            segment.sealed = true;
+        if self.active_segment_needs_sync {
+            self.open_active_segment()?
+                .sync_data()
+                .map_err(|err| wal_file_error("failed to fsync sealed WAL segment", &err))?;
+            self.active_segment_needs_sync = false;
         }
-        // Appends have already written every frame. Sync the file before
-        // moving on instead of recreating it from decoded records that are no
-        // longer kept resident.
-        self.open_active_segment()?
-            .sync_data()
-            .map_err(|err| wal_file_error("failed to fsync sealed WAL segment", &err))?;
         let segment_id = self.next_segment_id;
-        self.next_segment_id += 1;
         let segment = WalSegment {
             segment_id,
             first_index: 0,
@@ -1468,6 +1471,10 @@ impl PersistentRaftWal {
             sealed: false,
         };
         write_wal_segment_file(&self.options.dir, &segment)?;
+        if let Some(previous) = self.segments.last_mut() {
+            previous.sealed = true;
+        }
+        self.next_segment_id += 1;
         self.active_segment = None;
         self.expected_active_len = None;
         self.segments.push(segment);
