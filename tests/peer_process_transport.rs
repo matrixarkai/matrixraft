@@ -3077,6 +3077,16 @@ fn run_durable_batch(
     // Kill every process without a graceful flush; acknowledged WAL writes must survive.
     drop(voters);
     let recovered = start();
+    // Cold peers replay Ready on an exchange. Route any packets before
+    // sampling the applied count, which intentionally leaves Ready untouched.
+    for voter in &recovered {
+        deliver(
+            &recovered,
+            voter
+                .request(Request::InspectRange { start: 0, end: 0 })
+                .packets,
+        );
+    }
     for voter in &recovered {
         assert_application_history(voter, &expected);
     }
@@ -4481,8 +4491,17 @@ fn five_voter_leader_transfer_measurements() {
         assert_application_history(voter, &expected);
     }
     drop(voters);
-    for voter in start() {
-        assert_application_history(&voter, &expected);
+    let recovered = start();
+    for voter in &recovered {
+        deliver(
+            &recovered,
+            voter
+                .request(Request::InspectRange { start: 0, end: 0 })
+                .packets,
+        );
+    }
+    for voter in &recovered {
+        assert_application_history(voter, &expected);
     }
     if std::env::var_os("MATRIXRAFT_BENCH_TRANSFER_SAMPLES").is_some() {
         let timed_transfer_nanos: Vec<_> = transfers
