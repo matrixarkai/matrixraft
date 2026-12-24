@@ -3402,19 +3402,22 @@ fn run_durable_batch(
     let mut gate_times = Vec::new();
     let mut gate_started = None;
     if gate_workload.is_some() {
-        assert!(direct && proposals % gate_width == 0 && gate_width % batch_size == 0);
+        assert!(
+            direct && proposals.is_multiple_of(gate_width) && gate_width.is_multiple_of(batch_size)
+        );
     }
     report_benchmark_boundary("workload", "start");
     let workload_start = Instant::now();
     for (batch_index, entries) in expected.chunks(batch_size).enumerate() {
         let started = Instant::now();
         let first = batch_index * batch_size;
-        if gate_workload.is_some() && first % gate_width == 0 {
+        if gate_workload.is_some() && first.is_multiple_of(gate_width) {
             gate_started = Some(started);
         }
         let batch = if direct {
             let (committed, traffic) = voters[0].direct_write(entries, multi_entry);
-            if let Some(start) = gate_started.filter(|_| (first + entries.len()) % gate_width == 0)
+            if let Some(start) =
+                gate_started.filter(|_| (first + entries.len()).is_multiple_of(gate_width))
             {
                 gate_started = None;
                 gate_times.push(committed.acknowledged.duration_since(start).as_nanos());

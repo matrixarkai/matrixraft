@@ -507,7 +507,7 @@ fn hosted(
                 .saturating_sub(before.ticks_handed_over);
             let in_place = after.ticks_in_place.saturating_sub(before.ticks_in_place);
             let total = handed + in_place;
-            (total > 0).then(|| handed as f64 / total as f64)
+            (total > 0).then_some(handed as f64 / total as f64)
         }
         _ => None,
     };
