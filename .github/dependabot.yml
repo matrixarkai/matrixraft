@@ -10,6 +10,13 @@ updates:
         update-types:
           - minor
           - patch
+    ignore:
+      # prost is not a free-standing dependency here: the raft codec this crate
+      # builds on (raft with `prost-codec`) pins its own prost, and the two
+      # `Message` traits must be the same trait. Bumping prost alone compiles
+      # nothing (E0599 on `encode_to_vec`), and it merged once with red checks.
+      # It moves only together with the raft-core rev in Cargo.toml.
+      - dependency-name: prost
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
