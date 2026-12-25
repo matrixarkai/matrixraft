@@ -1124,6 +1124,22 @@ defaults to `None`. The journal writes and syncs zeros ahead of its logical
 end, then overwrites that space with records. Opening an existing WAL
 preserves its layout until a checkpoint replaces it.
 
+Choosing the extent. A refill writes and syncs a whole extent, so it shows in the
+tail of the write latency, not in the median. Measured on one ext4 virtual disk that was
+shared with other work, so treat the figures as a shape rather than a promise:
+
+- Three voters in separate processes, 4 KiB writes: median throughput rose about
+  1.3 times with a 1 MiB extent and about 1.27 times with 4 MiB, and the median exchange
+  latency fell in every round, with no change in allocations.
+- One voter, 4 KiB writes, 4000 writes: the median write was 1.9 to 2.6 times faster
+  with a 4 MiB extent, and its p99 was no worse than the original layout. A 1 MiB extent
+  refilled four times as often and its p99 was several times worse in two of the three rounds that recorded both tails.
+
+An extent of 4 MiB or more kept the tail in line with the original layout in these runs;
+1 MiB and smaller raised it. Run the ignored `zero_fill_write_latency_ab` test with
+`AB_EXTENT`, `AB_PAYLOAD`, `AB_WRITES` and `AB_DIR` set to a directory on the disk you will
+use, and compare the p99 and maximum lines as well as the median.
+
 Set `MATRIXRAFT_BENCH_WAL_ZERO_FILL_BYTES=4194304` for a 4 MiB extent in the
 process write benchmark. Leave the variable unset for the default layout.
 Keep compact commit watermarks disabled in both runs when comparing the
