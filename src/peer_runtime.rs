@@ -9842,7 +9842,10 @@ mod tests {
     }
     /// Per-write latency of a single voter with and without the zero-tail layout, interleaved in
     /// both orders. Run with `--ignored --nocapture`; prints microseconds per write and the file
-    /// length against the log length.
+    /// length against the log length. `AB_EXTENT` (bytes, default 32 MiB) and `AB_PAYLOAD`
+    /// (bytes, default 256) set the zero-fill extent and the write size, and each run prints its
+    /// p50, p99, p99.9 and maximum: a refill shows in the tail, not the median, so size the
+    /// extent and the write count together (4000 writes of 4096 bytes cross four 4 MiB extents).
     #[test]
     #[ignore]
     fn zero_fill_write_latency_ab() {
@@ -9855,13 +9858,21 @@ mod tests {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(400);
+        let extent: u64 = std::env::var("AB_EXTENT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32 << 20);
+        let payload: usize = std::env::var("AB_PAYLOAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256);
         let run = |zero: bool| -> (f64, u64, u64) {
             let directory =
                 tempfile::tempdir_in(std::env::var("AB_DIR").unwrap_or("/tmp".into())).unwrap();
             let config = options(directory.path().join("peer.wal"));
             let tuning = if zero {
                 PeerTuning {
-                    wal_zero_fill_bytes: Some(32 << 20),
+                    wal_zero_fill_bytes: Some(extent),
                     ..PeerTuning::default()
                 }
             } else {
@@ -9871,16 +9882,26 @@ mod tests {
             peer.campaign().unwrap();
             peer.process_ready(|_, _| Ok(())).unwrap();
             // The first write pays the fill; it is outside the timing.
-            peer.propose(vec![0; 256]).unwrap();
+            peer.propose(vec![0; payload]).unwrap();
             peer.process_ready(|_, _| Ok(())).unwrap();
             let mut times = Vec::with_capacity(writes);
             for i in 0..writes {
                 let start = std::time::Instant::now();
-                peer.propose(vec![(i % 251) as u8; 256]).unwrap();
+                peer.propose(vec![(i % 251) as u8; payload]).unwrap();
                 peer.process_ready(|_, _| Ok(())).unwrap();
                 times.push(start.elapsed().as_secs_f64() * 1e6);
             }
             times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let at =
+                |per_mille: usize| times[(times.len() * per_mille / 1000).min(times.len() - 1)];
+            println!(
+                "\n  [{}] p50 {:.0} p99 {:.0} p99.9 {:.0} max {:.0} us",
+                if zero { "on " } else { "off" },
+                at(500),
+                at(990),
+                at(999),
+                times[times.len() - 1]
+            );
             (
                 times[times.len() / 2],
                 peer.persisted_wal_bytes().unwrap(),
