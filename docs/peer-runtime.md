@@ -704,6 +704,39 @@ acknowledged. Drop waits for any such worker while retaining the storage lock.
 Host-owned read tasks may finish, but their late completions cannot revive a
 stopped peer or be supplied to a reopened instance.
 
+## Applying committed entries on host workers
+
+By default `process_ready` applies committed entries through the callback before it
+returns, so a slow application delays the next append and sync. Set
+`PeerTuning::max_inflight_apply_tasks` to `Some(n)`, from 1 through 64, to let
+the host apply them on its own workers while the peer keeps persisting and
+exchanging packets. `None`, the default, keeps the synchronous callback.
+
+Drive the peer with `process_ready_async_apply(restore)` in place of
+`process_ready`. It persists, sends, and advances consensus but applies nothing.
+Then call `take_application_tasks`, which claims each committed batch not yet
+handed out, up to `n` outstanding batches. A `PeerApplyTask` owns its entries:
+read them with `entries()` and mutate the application with them.
+
+Tasks for one peer must mutate the application in the order they were issued.
+Preparing a batch may run in parallel, and completions may reach the peer in any
+order. Finish a task with `finish()`, or with `reject_after(consumed)` to report an
+applied prefix and reject the rest, then give the returned `PeerApplyCompletion`
+to `complete_application_task`. A completion only works on the peer that issued
+the task. Applied positions advance only through a contiguous prefix of
+completed tasks.
+
+A rejected task, or one dropped without completing, leaves its entries
+unapplied. Do not apply later tasks, and report or drop them before a replacement
+checkpoint arrives. `required_application_checkpoint` returns the first index the
+peer needs a leader checkpoint to cover. A checkpoint restore waits until every
+issued task has settled.
+
+The pipeline helps when applying a batch costs about as much as a sync, because
+the apply of one batch overlaps the persistence of the next. With a fast
+application it adds a hand-off per batch and gains nothing, so leave it off
+unless application time shows up in write latency.
+
 ## Application checkpoints and lagging voters
 
 `set_checkpoint_transfer_limiters(send, receive)` attaches independent optional
