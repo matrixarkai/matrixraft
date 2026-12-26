@@ -919,6 +919,19 @@ fn invalid(s: impl ToString) -> RaftError {
 fn busy(s: impl ToString) -> RaftError {
     RaftError::Busy(s.to_string())
 }
+impl DurablePeer {
+    /// A rejected proposal leaves the core's uncommitted accounting unchanged,
+    /// so a drop that would have exceeded the budget is a full budget, which
+    /// frees as entries commit. Any other core refusal stays an invalid request.
+    fn refused_proposal(&self, error: raft_core::Error, added: usize) -> RaftError {
+        let dropped = matches!(error, raft_core::Error::ProposalDropped);
+        let used = self.raw.raft.uncommitted_size() as u64;
+        if dropped && used.saturating_add(added as u64) > self.uncommitted_limit {
+            return busy("uncommitted proposal bytes would exceed the limit");
+        }
+        invalid(error)
+    }
+}
 fn storage_error(s: impl ToString) -> RaftError {
     RaftError::Storage(s.to_string())
 }
@@ -4218,7 +4231,7 @@ impl DurablePeer {
         if batch {
             self.raw.raft.set_batch_append(false);
         }
-        result.map_err(invalid)?;
+        result.map_err(|error| self.refused_proposal(error, added_bytes))?;
         let index = self.raw.raft.raft_log.last_index();
         if index == before {
             return Err(invalid("peer proposal was not admitted"));
@@ -4286,6 +4299,7 @@ impl DurablePeer {
         let last = before
             .checked_add(payloads.len() as u64)
             .ok_or_else(|| invalid("peer proposal index exceeds limit"))?;
+        let batch_bytes = payloads.iter().map(Vec::len).sum::<usize>();
         let entries = payloads
             .into_iter()
             .map(|data| Entry {
@@ -4302,7 +4316,7 @@ impl DurablePeer {
                 entries,
                 ..Default::default()
             })
-            .map_err(invalid)?;
+            .map_err(|error| self.refused_proposal(error, batch_bytes))?;
         if self.raw.raft.raft_log.last_index() != last {
             return Err(invalid("peer proposal batch was not admitted"));
         }

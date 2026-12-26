@@ -49,3 +49,14 @@ fn a_malformed_proposal_is_still_invalid() {
         Err(RaftError::InvalidRequest(_))
     ));
 }
+
+#[test]
+fn a_full_uncommitted_budget_is_busy_until_entries_commit() {
+    let (_directory, mut peer) = leader(PeerTuning::default());
+    let payload = vec![7u8; 3 * 1024 * 1024];
+    peer.propose(payload.clone()).unwrap();
+    let second = peer.propose(payload.clone());
+    assert!(matches!(second, Err(RaftError::Busy(_))), "{second:?}");
+    peer.process_ready(|_, _| Ok(())).unwrap();
+    peer.propose(payload).unwrap();
+}

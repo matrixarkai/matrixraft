@@ -10,7 +10,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `RaftError::Busy` is a new variant for a request refused because a bounded
   resource is full or a leadership transfer is pending (read tokens, proposal or
-  campaign receipts, the durable log cache, a pending transfer). It is returned
+  campaign receipts, the durable log cache, a pending transfer, the uncommitted
+  byte budget). It is returned
   in place of `InvalidRequest` at those sites, so a host can retry it. Code that matches `RaftError` exhaustively needs an arm for
   it. See `docs/peer-runtime.md`, "Refusals that can be retried".
 
