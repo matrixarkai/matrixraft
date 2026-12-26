@@ -737,6 +737,20 @@ the apply of one batch overlaps the persistence of the next. With a fast
 application it adds a hand-off per batch and gains nothing, so leave it off
 unless application time shows up in write latency.
 
+`async_apply_overlap_probe` measures this: one voter on a virtual disk where a
+sync takes about 3 ms, 4 KiB writes, alternating rounds (four per row, eight for
+1 ms), and four outstanding batches. Total time for the same writes, synchronous callback over
+pipeline:
+
+| Application cost per entry | Speedup |
+|---|---|
+| none | 0.75 to 0.93 (the pipeline was slower) |
+| 1 ms | 1.13 to 1.68 |
+| 3 ms | 1.78 to 1.96 |
+
+Set `AB_DIR` to a directory on the disk you will use and `AB_APPLY_US` to your
+application's cost, and compare before enabling it.
+
 ## Application checkpoints and lagging voters
 
 `set_checkpoint_transfer_limiters(send, receive)` attaches independent optional
