@@ -406,6 +406,27 @@ fn tracked_proposals_require_real_acknowledgments_and_fail_closed_after_handoff(
 }
 
 #[test]
+fn a_proposal_during_a_pending_transfer_is_busy_then_not_leader() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    let leader = group.get_mut(&1).unwrap();
+    leader.transfer_leadership(2).unwrap();
+    let during = leader.propose(vec![7]);
+    assert!(matches!(during, Err(RaftError::Busy(_))), "{during:?}");
+    let batch = leader.propose_batch(vec![vec![7]]);
+    assert!(matches!(batch, Err(RaftError::Busy(_))), "{batch:?}");
+    pump(&mut group, &mut applied, None);
+    assert!(group[&2].is_leader());
+    assert!(matches!(
+        group.get_mut(&1).unwrap().propose(vec![7]),
+        Err(RaftError::NotLeader(1))
+    ));
+}
+
+#[test]
 fn timed_reads_reclaim_partitioned_requests_without_accepting_late_confirmations() {
     use std::time::Duration;
     let dir = Directory::new();

@@ -4167,6 +4167,9 @@ impl DurablePeer {
         if payload.is_empty() || payload.len() > 4 * 1024 * 1024 {
             return Err(invalid("peer proposal must contain 1..4 MiB"));
         }
+        if self.raw.raft.lead_transferee.is_some() {
+            return Err(busy("leadership transfer is in progress"));
+        }
         let before = self.raw.raft.raft_log.last_index();
         let context = options.context();
         let raft = &mut self.raw.raft;
@@ -4275,6 +4278,9 @@ impl DurablePeer {
             return Err(invalid(
                 "peer proposal batch must contain nonempty values totaling at most 4 MiB",
             ));
+        }
+        if self.raw.raft.lead_transferee.is_some() {
+            return Err(busy("leadership transfer is in progress"));
         }
         let before = self.raw.raft.raft_log.last_index();
         let last = before

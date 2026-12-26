@@ -713,14 +713,16 @@ changes the log. The peer returns it when:
 - a read is admitted while `max_pending_reads` tokens are outstanding
 - a tracked proposal or campaign is admitted while its receipt budget is full
 - a proposal arrives while the durable log cache is waiting for commitment
+- a proposal or batch arrives while a leadership transfer is pending; once the
+  target wins, the old leader reports `NotLeader`
 
 Every other refusal that is not a leadership or storage condition remains
 `RaftError::InvalidRequest`, which a retry will not fix: an empty or oversized
 payload, a disabled feature, a stale term fence, a receipt from another peer.
 A host should retry `Busy` after driving Ready and polling, and report
-`InvalidRequest` to its caller. A proposal the consensus core drops, for example
-during a pending leadership transfer or past the uncommitted-byte limit, is not
-yet distinguished and still reports `InvalidRequest`.
+`InvalidRequest` to its caller. A proposal the consensus core drops for another
+reason, for example past the uncommitted-byte limit, is not yet distinguished
+and still reports `InvalidRequest`.
 
 ## Applying committed entries on host workers
 
