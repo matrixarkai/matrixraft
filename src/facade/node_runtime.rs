@@ -4371,6 +4371,7 @@ fn error_is_unrecoverable(error: &RaftError) -> bool {
         | RaftError::NoLeader
         | RaftError::NotLeader(_)
         | RaftError::InvalidRequest(_)
+        | RaftError::Busy(_)
         | RaftError::Transport(_) => false,
     }
 }

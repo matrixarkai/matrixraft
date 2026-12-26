@@ -90,7 +90,7 @@ impl DurablePeer {
             .as_ref()
             .ok_or_else(|| invalid("campaign receipts are disabled"))?;
         if tracker.pending.len() >= tracker.limit {
-            return Err(invalid("campaign receipt admission limit reached"));
+            return Err(busy("campaign receipt admission limit reached"));
         }
         let was_leader = self.is_leader();
         if forced {

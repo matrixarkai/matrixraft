@@ -704,6 +704,28 @@ acknowledged. Drop waits for any such worker while retaining the storage lock.
 Host-owned read tasks may finish, but their late completions cannot revive a
 stopped peer or be supplied to a reopened instance.
 
+## Refusals that can be retried
+
+`RaftError::Busy` means the request was well formed but a bounded resource is
+full, so trying again after the peer makes progress can succeed. It never
+changes the log. The peer returns it when:
+
+- a read is admitted while `max_pending_reads` tokens are outstanding
+- a tracked proposal or campaign is admitted while its receipt budget is full
+- a proposal arrives while the durable log cache is waiting for commitment
+- a proposal or batch arrives while a leadership transfer is pending; once the
+  target wins, the old leader reports `NotLeader`
+- a proposal or batch would exceed `max_uncommitted_size`; it succeeds again once
+  earlier entries commit
+
+Every other refusal that is not a leadership or storage condition remains
+`RaftError::InvalidRequest`, which a retry will not fix: an empty or oversized
+payload, a disabled feature, a stale term fence, a receipt from another peer.
+A host should retry `Busy` after driving Ready and polling, and report
+`InvalidRequest` to its caller. A proposal the consensus core drops for any other
+reason, for example because this node is no longer in the membership, still
+reports `InvalidRequest`.
+
 ## Applying committed entries on host workers
 
 By default `process_ready` applies committed entries through the callback before it

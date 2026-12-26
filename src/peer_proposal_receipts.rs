@@ -299,7 +299,7 @@ impl DurablePeer {
             .as_ref()
             .ok_or_else(|| invalid("proposal receipts are disabled"))?;
         if count == 0 || count > tracker.limit.saturating_sub(tracker.pending.len()) {
-            return Err(invalid("proposal receipt admission limit reached"));
+            return Err(busy("proposal receipt admission limit reached"));
         }
         Ok(deadline)
     }

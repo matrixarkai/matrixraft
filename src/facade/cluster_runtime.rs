@@ -16,6 +16,10 @@ pub enum RaftError {
     NotLeader(NodeId),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+    /// The request was well formed but a bounded resource is full. Retrying
+    /// after the peer makes progress can succeed; it does not change the log.
+    #[error("busy: {0}")]
+    Busy(String),
     #[error("transport error: {0}")]
     Transport(String),
     #[error("storage error: {0}")]
