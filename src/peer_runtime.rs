@@ -916,6 +916,9 @@ struct WalBatch {
 fn invalid(s: impl ToString) -> RaftError {
     RaftError::InvalidRequest(s.to_string())
 }
+fn busy(s: impl ToString) -> RaftError {
+    RaftError::Busy(s.to_string())
+}
 fn storage_error(s: impl ToString) -> RaftError {
     RaftError::Storage(s.to_string())
 }
@@ -4159,7 +4162,7 @@ impl DurablePeer {
                 .cache
                 .busy(self.store.memory.rl().hard_state().commit)
         {
-            return Err(invalid("durable log cache is waiting for commitment"));
+            return Err(busy("durable log cache is waiting for commitment"));
         }
         if payload.is_empty() || payload.len() > 4 * 1024 * 1024 {
             return Err(invalid("peer proposal must contain 1..4 MiB"));
@@ -4256,7 +4259,7 @@ impl DurablePeer {
                 .cache
                 .busy(self.store.memory.rl().hard_state().commit)
         {
-            return Err(invalid("durable log cache is waiting for commitment"));
+            return Err(busy("durable log cache is waiting for commitment"));
         }
         if payloads.is_empty() || payloads.len() > 1024 {
             return Err(invalid("peer proposal batch must contain 1..1024 entries"));
@@ -4567,7 +4570,7 @@ impl DurablePeer {
             self.deferred_reads.clear();
         }
         if self.pending_reads.len() >= self.read_limit {
-            return Err(invalid("peer read admission limit reached"));
+            return Err(busy("peer read admission limit reached"));
         }
         self.read_sequence = self
             .read_sequence

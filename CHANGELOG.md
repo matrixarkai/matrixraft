@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `RaftError::Busy` is a new variant for a request refused because a bounded
+  resource is full (read tokens, proposal or campaign receipts, the durable log
+  cache). It is returned in place of `InvalidRequest` at those five sites, so a
+  host can retry it. Code that matches `RaftError` exhaustively needs an arm for
+  it. See `docs/peer-runtime.md`, "Refusals that can be retried".
+
 ### Added
 
 - Linearizable follower reads via leader-confirmed ReadIndex forwarding
