@@ -3855,12 +3855,35 @@ fn repeated_checkpoints_bound_history_and_missing_wal_is_not_reinitialized() {
 
 #[test]
 fn lost_snapshots_and_acknowledgments_are_retried_without_reapplying_state() {
+    assert_lost_checkpoint_retry(None);
+}
+
+#[test]
+fn checkpoint_inactivity_retries_lost_images_and_installation_responses() {
+    assert_lost_checkpoint_retry(Some(3));
+}
+
+fn assert_lost_checkpoint_retry(inactivity: Option<usize>) {
     for kind in [
         raft_core::eraftpb::MessageType::MsgSnapshot,
         raft_core::eraftpb::MessageType::MsgAppendResponse,
     ] {
         let dir = Directory::new();
-        let mut peers = peers(&dir);
+        let mut peers: BTreeMap<_, _> = (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    DurablePeer::open_with_tuning(
+                        dir.options(id, vec![1, 2, 3]),
+                        PeerTuning {
+                            checkpoint_inactivity_tick: inactivity,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
         let mut apps = BTreeMap::new();
         peers.get_mut(&1).unwrap().campaign().unwrap();
         pump_checkpoints(&mut peers, &mut apps, None);
@@ -4187,9 +4210,32 @@ fn paused_checkpoint_quota_cannot_release_payload_after_leadership_changes() {
 
 #[test]
 fn streamed_checkpoints_survive_packet_loss_duplicates_and_receiver_restart() {
+    assert_streamed_checkpoint_retry(None);
+}
+
+#[test]
+fn checkpoint_inactivity_streamed_retries_preserve_application_and_restart_state() {
+    assert_streamed_checkpoint_retry(Some(3));
+}
+
+fn assert_streamed_checkpoint_retry(inactivity: Option<usize>) {
     for kind in 0..=6 {
         let dir = Directory::new();
-        let mut peers = peers(&dir);
+        let mut peers: BTreeMap<_, _> = (1..=3)
+            .map(|id| {
+                (
+                    id,
+                    DurablePeer::open_with_tuning(
+                        dir.options(id, vec![1, 2, 3]),
+                        PeerTuning {
+                            checkpoint_inactivity_tick: inactivity,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
         let mut apps = BTreeMap::new();
         let mut fault = TransferFault {
             kind: 0,
