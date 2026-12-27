@@ -77,6 +77,7 @@ mod log_cache;
 pub use async_reads::{PeerLogReadCompletion, PeerLogReadTask};
 #[path = "peer_lifecycle.rs"]
 mod lifecycle;
+pub use lifecycle::PeerOpenMode;
 #[path = "peer_membership.rs"]
 mod membership;
 #[path = "peer_membership_roles.rs"]
@@ -140,6 +141,8 @@ pub struct PeerOptions {
 /// supplied by the host; these settings are not journaled and may change on reopen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerTuning {
+    /// Storage creation and application recovery intent for this open attempt.
+    pub open_mode: PeerOpenMode,
     pub election_tick: usize,
     pub heartbeat_tick: usize,
     /// Optional handoff deadline independent of elections. None retains the
@@ -224,6 +227,7 @@ pub struct PeerTuning {
 impl Default for PeerTuning {
     fn default() -> Self {
         Self {
+            open_mode: PeerOpenMode::OpenOrCreate,
             election_tick: 10,
             heartbeat_tick: 2,
             transfer_timeout_tick: None,
@@ -261,6 +265,7 @@ impl PeerTuning {
             .or_else(|| self.max_inflight_apply_tasks.map(|_| 65536))
     }
     fn config(self, id: u64) -> Result<Config, RaftError> {
+        self.open_mode.validate()?;
         startup_hold::Hold::validate(self.startup_election_delay)?;
         if self.election_tick > usize::MAX / 2
             || self
@@ -1830,22 +1835,35 @@ impl Journal {
         self.file.sync_all().map_err(storage_error)
     }
 
+    #[cfg(test)]
     fn open(
         options: &PeerOptions,
         store: &PeerStorage,
         zero_chunk: u64,
     ) -> Result<Self, RaftError> {
+        Self::open_with_mode(options, store, zero_chunk, PeerOpenMode::OpenOrCreate)
+    }
+    fn open_with_mode(
+        options: &PeerOptions,
+        store: &PeerStorage,
+        zero_chunk: u64,
+        mode: PeerOpenMode,
+    ) -> Result<Self, RaftError> {
         let path = &options.wal_path;
+        mode.check_path(path)?;
+        let create_new = matches!(mode, PeerOpenMode::CreateNew { .. });
         let lock_path = path.with_extension("runtime.lock");
         let lock_existed = lock_path.exists();
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(!create_new)
+            .create_new(create_new)
             .truncate(false)
             .open(&lock_path)
             .map_err(storage_error)?;
         fs2::FileExt::try_lock_exclusive(&lock).map_err(storage_error)?;
+        mode.check_path(path)?;
         let existed = path.exists();
         if lock_existed && !existed {
             return Err(storage_error("peer WAL is missing beside its runtime lock"));
@@ -1853,7 +1871,8 @@ impl Journal {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(mode == PeerOpenMode::OpenOrCreate)
+            .create_new(create_new)
             .truncate(false)
             .open(path)
             .map_err(storage_error)?;
@@ -2059,6 +2078,7 @@ impl Journal {
             store.refresh_cache(options, offset, false)?;
         }
         assembly.finish()?;
+        mode.check_checkpoint(store)?;
         checkpoint_file::cleanup(
             &store.payload_directory,
             store
@@ -2117,8 +2137,17 @@ impl Journal {
         // Fill the first chunk now, while the peer is not serving, so no request waits on it.
         journal.prefill()?;
         if offset == 0 || (!identity_seen && journal.witness_identity.is_some()) {
-            let mut initial = batch(options, None, &[]);
-            initial.witness_identity = witness_identity::bytes(&journal.witness_identity).to_vec();
+            let initial = mode.initial_record(options, store)?;
+            if !initial.snapshot.is_empty() {
+                install_from(
+                    store,
+                    &initial,
+                    SnapshotSource::Journal,
+                    None,
+                    false,
+                    &mut Vec::new(),
+                )?;
+            }
             journal.append(&initial)?;
         }
         store.refresh_cache(options, journal.length, false)?;
@@ -3392,13 +3421,21 @@ impl DurablePeer {
             log_index: Default::default(),
             snapshot_wanted: Default::default(),
         };
-        let mut journal = Journal::open(&options, &store, tuning.wal_zero_fill_bytes.unwrap_or(0))?;
+        let mut journal = Journal::open_with_mode(
+            &options,
+            &store,
+            tuning.wal_zero_fill_bytes.unwrap_or(0),
+            tuning.open_mode,
+        )?;
         if tuning.compact_command_records && store.witness_identity.is_none() {
             journal.compact_configuration_digest =
                 Some(wal_configuration_digest(&options.voters, &store.permitted));
         }
         let read_lease_fence = read_lease_fence::Fence::recover(&options.wal_path)?;
         journal.reserve_chunk = tuning.wal_preallocate_bytes.unwrap_or(0);
+        if tuning.open_mode == PeerOpenMode::RecoverFromCheckpoint {
+            journal.reset_application_floor(&options, &store)?;
+        }
         let checkpoint = store.checkpoint.lock().unwrap().clone();
         let mut policy = membership_roles::decode(
             &store.checkpoint_promotions.lock().unwrap(),
@@ -6966,7 +7003,7 @@ mod tests {
     // A spawned child can briefly retain another thread's file locks before
     // exec closes inherited descriptors. Keep process creation exclusive with
     // these WAL fixtures; ordinary file tests can still run together.
-    static PROCESS_FIXTURE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    pub(super) static PROCESS_FIXTURE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     #[derive(Default)]
     struct VectoredProbe {
@@ -8115,6 +8152,17 @@ mod tests {
         let Some(path) = std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_WAL") else {
             return;
         };
+        if std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_RECOVER").is_some() {
+            let _peer = DurablePeer::open_with_tuning(
+                options(PathBuf::from(path)),
+                PeerTuning {
+                    open_mode: PeerOpenMode::RecoverFromCheckpoint,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            panic!("checkpoint recovery crash hook did not run");
+        }
         let mut peer = DurablePeer::open(options(PathBuf::from(path))).unwrap();
         peer.process_ready(|_, _| Ok(())).unwrap();
         let size: usize = std::env::var("MATRIXRAFT_CHECKPOINT_TEST_SIZE")
@@ -8133,6 +8181,117 @@ mod tests {
             peer.checkpoint(bytes).unwrap();
         }
         panic!("checkpoint crash hook did not run");
+    }
+    #[test]
+    fn checkpoint_recovery_process_crashes_preserve_replay_floors() {
+        use std::cell::RefCell;
+        let _fixture = PROCESS_FIXTURE.write().unwrap();
+        for format in 0..3 {
+            let mut phases = vec!["before_sync", "before_publish", "after_publish"];
+            if format == 1 {
+                phases.push("during_write");
+            } else if format == 2 {
+                phases.push("after_payload_sync");
+            }
+            for phase in phases {
+                let directory = tempfile::tempdir().unwrap();
+                let wal = directory.path().join("peer.wal");
+                let config = options(wal.clone());
+                let mut peer = DurablePeer::open_with_tuning(
+                    config.clone(),
+                    PeerTuning {
+                        open_mode: PeerOpenMode::CreateNew { applied_index: 0 },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                peer.campaign().unwrap();
+                peer.process_ready(|_, _| Ok(())).unwrap();
+                for value in 1..=2u64 {
+                    peer.propose(value.to_be_bytes().to_vec()).unwrap();
+                    peer.process_ready(|_, _| Ok(())).unwrap();
+                }
+                let length = match format {
+                    0 => 16,
+                    1 => 5 * 1024 * 1024,
+                    _ => 8192,
+                };
+                let mut image = vec![0; length];
+                image[..8].copy_from_slice(&1u64.to_be_bytes());
+                image[8..16].copy_from_slice(&2u64.to_be_bytes());
+                if format == 2 {
+                    peer.checkpoint_from_reader(&mut image.as_slice(), length as u64)
+                        .unwrap();
+                } else {
+                    peer.checkpoint(image.clone()).unwrap();
+                }
+                for value in 3..=4u64 {
+                    peer.propose(value.to_be_bytes().to_vec()).unwrap();
+                    peer.process_ready(|_, _| Ok(())).unwrap();
+                }
+                let floor = peer.applied_index();
+                peer.set_flushed_index(floor).unwrap();
+                drop(peer);
+                let original = std::fs::read(&wal).unwrap();
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "peer_runtime::tests::checkpoint_crash_child",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_PHASE", phase)
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_WAL", &wal)
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_RECOVER", "1")
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{format} {phase}: {child:?}");
+                assert!(String::from_utf8_lossy(&child.stdout).contains("CHECKPOINT_CRASH_REACHED"));
+                if phase != "after_publish" {
+                    assert_eq!(std::fs::read(&wal).unwrap(), original);
+                }
+                let mut peer = DurablePeer::open_with_tuning(
+                    config,
+                    PeerTuning {
+                        open_mode: PeerOpenMode::OpenExisting,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let reset = phase == "after_publish";
+                assert_eq!(peer.flushed_index().unwrap(), if reset { 0 } else { floor });
+                let values = RefCell::new(if reset {
+                    Vec::new()
+                } else {
+                    vec![1u64, 2, 3, 4]
+                });
+                let mut restored = false;
+                peer.process_ready_with_snapshot_reader(
+                    |_, data| {
+                        if !data.is_empty() {
+                            values
+                                .borrow_mut()
+                                .push(u64::from_be_bytes(data.try_into().unwrap()));
+                        }
+                        Ok(())
+                    },
+                    |_, reader, length| {
+                        assert_eq!(length, image.len() as u64);
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes).unwrap();
+                        assert_eq!(bytes, image);
+                        *values.borrow_mut() = vec![1, 2];
+                        restored = true;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(restored, reset);
+                assert_eq!(values.borrow().as_slice(), [1, 2, 3, 4]);
+                assert_eq!(peer.applied_index(), floor);
+                peer.capture_log_reader().unwrap().verify().unwrap();
+            }
+        }
     }
     #[test]
     fn checkpoint_process_crashes_preserve_old_or_new_complete_history() {
@@ -8177,6 +8336,7 @@ mod tests {
                     "--ignored",
                     "--nocapture",
                 ])
+                .env_remove("MATRIXRAFT_CHECKPOINT_TEST_RECOVER")
                 .env("MATRIXRAFT_CHECKPOINT_TEST_PHASE", phase)
                 .env("MATRIXRAFT_CHECKPOINT_TEST_WAL", &wal)
                 .env("MATRIXRAFT_CHECKPOINT_TEST_SIZE", size.to_string())

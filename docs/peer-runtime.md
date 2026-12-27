@@ -17,6 +17,50 @@ message budget. Election ticks cannot exceed half the platform's maximum `usize`
 Read confirmation continues to use quorum-safe mode even if quorum-based leader
 step-down is disabled.
 
+**Storage lifecycle**
+
+`PeerTuning::open_mode` states the intent of one open attempt. It applies to plain,
+membership-enabled, and role-aware constructors:
+
+- `PeerOpenMode::OpenOrCreate` retains the default behavior and journal bytes.
+- `PeerOpenMode::CreateNew { applied_index: 0 }` atomically creates fresh storage
+  and rejects existing storage, including an empty or damaged journal. Concurrent
+  creators cannot both initialize the same path.
+- `PeerOpenMode::OpenExisting` requires a journal. A missing journal is an error,
+  not permission to initialize another group.
+- `PeerOpenMode::RecoverFromCheckpoint` requires a real retained application
+  image, restores it, and replays its retained suffix even if the old application
+  had reported a later flush floor. A deferred log marker is not an image.
+
+Choose `OpenExisting` rather than reusing `CreateNew` when reopening storage.
+The directory must already exist, and all handles holding the old peer's storage
+lock must be dropped first. A missing-path rejection creates neither a journal
+nor a runtime lock. A required-image rejection does not repair an incomplete tail.
+
+A nonzero `CreateNew { applied_index }` starts a new group above an application
+base the host already holds durably. It does not import an arbitrary existing
+Raft history or manufacture application state. The base and its bootstrap
+membership are persisted together in the initial journal frame, at storage term
+one; later positions are established by real consensus. The terminal two `u64`
+positions are not accepted as a base. Reopening skips that application base and
+replays later committed entries. No restore callback receives the deferred base.
+
+There is no transferable application image until the host captures one. A lower
+follower waits for a real image: `snapshot_wanted()` requests capture, and
+`checkpoint` can replace the deferred base at the same index. New entries still
+require actual remote acknowledgments. Bootstrap voters must agree on the
+application history represented by the configured base.
+
+Checkpoint recovery durably removes the old flush floor before returning a peer
+or permitting a restore callback. When a floor exists, this uses atomic journal
+replacement, retaining the checkpoint payload, complete log suffix, term, and vote.
+Its startup I/O and staging cost follow the retained suffix. Even a crash before
+the first callback cannot leave a later ordinary reopen skipping required replay.
+Membership recovery also starts at the checkpoint and replays later configuration
+changes. Successful restoration is still required before application progress or
+quorum reads can be reported. Normal open behavior is unchanged, and these modes
+introduce no new packet or journal encoding.
+
 `PeerTuning::max_pending_campaign_receipts` optionally admits 1 through 65,536
 campaign completions. `None` disables the receipt APIs without changing ordinary
 election behavior. `campaign_tracked` and `force_campaign_tracked` return a
