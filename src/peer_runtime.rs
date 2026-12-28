@@ -28,6 +28,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "peer_host.rs"]
+mod host;
+pub use host::{PeerHost, PeerHostHandle, PeerHostRequest, PeerPacketDispatch, PeerReadyHandler};
+
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 
@@ -62,6 +66,8 @@ mod read_lease_fence;
 mod replica_retention;
 #[path = "peer_startup_hold.rs"]
 mod startup_hold;
+#[path = "peer_wal_recycle.rs"]
+mod wal_recycle;
 pub use append_reorder::AppendReorderTuning;
 pub use read_deadlines::{PeerReadStatus, PeerReadTicket};
 #[path = "peer_proposal_receipts.rs"]
@@ -77,6 +83,7 @@ mod log_cache;
 pub use async_reads::{PeerLogReadCompletion, PeerLogReadTask};
 #[path = "peer_lifecycle.rs"]
 mod lifecycle;
+pub use lifecycle::PeerOpenMode;
 #[path = "peer_membership.rs"]
 mod membership;
 #[path = "peer_membership_roles.rs"]
@@ -140,6 +147,8 @@ pub struct PeerOptions {
 /// supplied by the host; these settings are not journaled and may change on reopen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerTuning {
+    /// Storage creation and application recovery intent for this open attempt.
+    pub open_mode: PeerOpenMode,
     pub election_tick: usize,
     pub heartbeat_tick: usize,
     /// Optional handoff deadline independent of elections. None retains the
@@ -165,9 +174,18 @@ pub struct PeerTuning {
     /// Optional simultaneous outgoing checkpoint limit. Some frames every
     /// snapshot; None retains one bulk sender and the direct small-image path.
     pub max_checkpoint_sends: Option<usize>,
+    /// Optional inactivity window for checkpoint transfers and final installation
+    /// responses, in host ticks. None retains the existing phase-specific windows.
+    pub checkpoint_inactivity_tick: Option<usize>,
     /// Optional applied encoded-entry byte threshold for due capture requests.
     /// None keeps captures entirely manual. This is not a journal size cap.
     pub checkpoint_after_bytes: Option<u64>,
+    /// Optional logical WAL growth threshold for automatic flushed-log recycling,
+    /// 1 byte through 512 MiB. Ready processing and ticks attempt recycling only
+    /// at settled application/read boundaries, up to the durable flushed index
+    /// and protected replicas' acknowledged positions. None keeps recycling manual.
+    /// This is a hint, not a size cap: blocked retention may keep growing the WAL.
+    pub wal_recycle_after_bytes: Option<u64>,
     /// Optional WAL preallocation chunk, 4 KiB through 512 MiB. When set, the journal reserves
     /// disk blocks ahead of its end in chunks of at least this size, so appends write into space
     /// that is already allocated. The file length stays the logical length of the log, so
@@ -224,6 +242,7 @@ pub struct PeerTuning {
 impl Default for PeerTuning {
     fn default() -> Self {
         Self {
+            open_mode: PeerOpenMode::OpenOrCreate,
             election_tick: 10,
             heartbeat_tick: 2,
             transfer_timeout_tick: None,
@@ -237,7 +256,9 @@ impl Default for PeerTuning {
             max_disk_replicate_entries: None,
             max_pending_reads: 1,
             max_checkpoint_sends: None,
+            checkpoint_inactivity_tick: None,
             checkpoint_after_bytes: None,
+            wal_recycle_after_bytes: None,
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
             compact_commit_watermarks: false,
@@ -261,10 +282,14 @@ impl PeerTuning {
             .or_else(|| self.max_inflight_apply_tasks.map(|_| 65536))
     }
     fn config(self, id: u64) -> Result<Config, RaftError> {
+        self.open_mode.validate()?;
         startup_hold::Hold::validate(self.startup_election_delay)?;
         if self.election_tick > usize::MAX / 2
             || self
                 .replica_inactivity_tick
+                .is_some_and(|ticks| ticks == 0 || ticks > usize::MAX / 2)
+            || self
+                .checkpoint_inactivity_tick
                 .is_some_and(|ticks| ticks == 0 || ticks > usize::MAX / 2)
             || self
                 .max_pending_proposal_receipts
@@ -277,6 +302,9 @@ impl PeerTuning {
                 .is_some_and(|limit| !(1..=64).contains(&limit))
             || self
                 .checkpoint_after_bytes
+                .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
+            || self
+                .wal_recycle_after_bytes
                 .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
             || self
                 .transfer_timeout_tick
@@ -1773,6 +1801,7 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     }
 }
 struct Journal {
+    recycle_base: u64,
     compact_configuration_digest: Option<u64>,
     ready_record_buffer: Vec<u8>,
     ready_batch: WalBatch,
@@ -1846,22 +1875,35 @@ impl Journal {
         self.file.sync_all().map_err(storage_error)
     }
 
+    #[cfg(test)]
     fn open(
         options: &PeerOptions,
         store: &PeerStorage,
         zero_chunk: u64,
     ) -> Result<Self, RaftError> {
+        Self::open_with_mode(options, store, zero_chunk, PeerOpenMode::OpenOrCreate)
+    }
+    fn open_with_mode(
+        options: &PeerOptions,
+        store: &PeerStorage,
+        zero_chunk: u64,
+        mode: PeerOpenMode,
+    ) -> Result<Self, RaftError> {
         let path = &options.wal_path;
+        mode.check_path(path)?;
+        let create_new = matches!(mode, PeerOpenMode::CreateNew { .. });
         let lock_path = path.with_extension("runtime.lock");
         let lock_existed = lock_path.exists();
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(!create_new)
+            .create_new(create_new)
             .truncate(false)
             .open(&lock_path)
             .map_err(storage_error)?;
         fs2::FileExt::try_lock_exclusive(&lock).map_err(storage_error)?;
+        mode.check_path(path)?;
         let existed = path.exists();
         if lock_existed && !existed {
             return Err(storage_error("peer WAL is missing beside its runtime lock"));
@@ -1869,7 +1911,8 @@ impl Journal {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(mode == PeerOpenMode::OpenOrCreate)
+            .create_new(create_new)
             .truncate(false)
             .open(path)
             .map_err(storage_error)?;
@@ -2075,6 +2118,7 @@ impl Journal {
             store.refresh_cache(options, offset, false)?;
         }
         assembly.finish()?;
+        mode.check_checkpoint(store)?;
         checkpoint_file::cleanup(
             &store.payload_directory,
             store
@@ -2108,6 +2152,7 @@ impl Journal {
         .and_then(|f| f.sync_all())
         .map_err(storage_error)?;
         let mut journal = Self {
+            recycle_base: 0,
             compact_configuration_digest: None,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
@@ -2133,8 +2178,17 @@ impl Journal {
         // Fill the first chunk now, while the peer is not serving, so no request waits on it.
         journal.prefill()?;
         if offset == 0 || (!identity_seen && journal.witness_identity.is_some()) {
-            let mut initial = batch(options, None, &[]);
-            initial.witness_identity = witness_identity::bytes(&journal.witness_identity).to_vec();
+            let initial = mode.initial_record(options, store)?;
+            if !initial.snapshot.is_empty() {
+                install_from(
+                    store,
+                    &initial,
+                    SnapshotSource::Journal,
+                    None,
+                    false,
+                    &mut Vec::new(),
+                )?;
+            }
             journal.append(&initial)?;
         }
         store.refresh_cache(options, journal.length, false)?;
@@ -2167,6 +2221,7 @@ impl Journal {
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         let mut replacement = Journal {
+            recycle_base: 0,
             compact_configuration_digest: self.compact_configuration_digest,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
@@ -2291,6 +2346,7 @@ impl Journal {
         // The replacement inode is synced and locked before it becomes the WAL.
         // The stable runtime lock excludes openers across the inode replacement.
         std::fs::rename(&temporary, &options.wal_path).map_err(storage_error)?;
+        replacement.recycle_base = replacement.length;
         // The replacement was synced above, which is one more barrier, and the count is of the
         // peer's lifetime, so it carries over instead of restarting with the new file.
         let barriers = self.barriers.saturating_add(1);
@@ -3129,6 +3185,7 @@ pub type EarlyPacketSink = Box<dyn FnMut(Vec<PeerPacket>) -> Result<(), RaftErro
 
 /// One actual Raft peer. Remote votes and append acknowledgments enter only via `step`.
 pub struct DurablePeer {
+    wal_recycle_after_bytes: Option<u64>,
     compact_commit_watermarks: bool,
     short_commit_watermarks: bool,
     early_sink: Option<EarlyPacketSink>,
@@ -3155,7 +3212,8 @@ pub struct DurablePeer {
     deferred_reads: VecDeque<u64>,
     pending_restore: Option<Arc<Snapshot>>,
     restore_floor: u64,
-    snapshot_flights: BTreeMap<u64, (u64, u64, u8)>,
+    snapshot_flights: BTreeMap<u64, (u64, u64, usize)>,
+    checkpoint_inactivity_tick: Option<usize>,
     stream: snapshot_stream::Stream,
     incoming_payload: Option<(LogId, Arc<checkpoint_file::Blob>)>,
     checkpoint_policy: checkpoint_policy::Policy,
@@ -3381,7 +3439,7 @@ impl DurablePeer {
             || unique.contains(&0)
             || unique.len() != options.voters.len()
             || unique.is_empty()
-            || (!permitted.is_empty() && unique.len() > 7)
+            || (!permitted.is_empty() && unique.len() > membership::MAX_MEMBERS)
             || (permitted.is_empty() && !unique.contains(&options.node_id))
         {
             return Err(invalid("invalid peer identity or voter set"));
@@ -3408,13 +3466,21 @@ impl DurablePeer {
             log_index: Default::default(),
             snapshot_wanted: Default::default(),
         };
-        let mut journal = Journal::open(&options, &store, tuning.wal_zero_fill_bytes.unwrap_or(0))?;
+        let mut journal = Journal::open_with_mode(
+            &options,
+            &store,
+            tuning.wal_zero_fill_bytes.unwrap_or(0),
+            tuning.open_mode,
+        )?;
         if tuning.compact_command_records && store.witness_identity.is_none() {
             journal.compact_configuration_digest =
                 Some(wal_configuration_digest(&options.voters, &store.permitted));
         }
         let read_lease_fence = read_lease_fence::Fence::recover(&options.wal_path)?;
         journal.reserve_chunk = tuning.wal_preallocate_bytes.unwrap_or(0);
+        if tuning.open_mode == PeerOpenMode::RecoverFromCheckpoint {
+            journal.reset_application_floor(&options, &store)?;
+        }
         let checkpoint = store.checkpoint.lock().unwrap().clone();
         let mut policy = membership_roles::decode(
             &store.checkpoint_promotions.lock().unwrap(),
@@ -3475,6 +3541,7 @@ impl DurablePeer {
         stream.permitted = store.permitted.clone();
         stream.witness_identity = store.witness_identity.clone();
         stream.send_capacity = tuning.max_checkpoint_sends.unwrap_or(1);
+        stream.inactivity_tick = tuning.checkpoint_inactivity_tick.unwrap_or(100);
         stream.frame_all_sends = tuning.max_checkpoint_sends.is_some();
         stream.packet_reserve = store
             .witness_identity
@@ -3485,6 +3552,7 @@ impl DurablePeer {
             .as_ref()
             .map_or_else(BTreeSet::new, |roles| roles.witnesses.clone());
         let mut peer = Self {
+            wal_recycle_after_bytes: tuning.wal_recycle_after_bytes,
             compact_commit_watermarks: tuning.compact_commit_watermarks,
             short_commit_watermarks: tuning.short_commit_watermarks,
             pending_apply: config.applied,
@@ -3525,6 +3593,7 @@ impl DurablePeer {
             pending_restore,
             restore_floor: 0,
             snapshot_flights: BTreeMap::new(),
+            checkpoint_inactivity_tick: tuning.checkpoint_inactivity_tick,
             stream,
             incoming_payload: None,
             checkpoint_policy: checkpoint_policy::Policy::new(tuning.checkpoint_after_bytes),
@@ -3673,6 +3742,9 @@ impl DurablePeer {
     /// marker and lets the follower catch up. Until it does the follower waits. A reopen does not
     /// call the restore callback for the marker, because the application already holds that state.
     pub fn trim_log_to(&mut self, index: u64) -> Result<(), RaftError> {
+        self.trim_log_to_inner(index, false)
+    }
+    fn trim_log_to_inner(&mut self, index: u64, defer_if_busy: bool) -> Result<(), RaftError> {
         self.healthy()?;
         self.membership_recovered()?;
         if index > self.journal.flushed_index {
@@ -3693,12 +3765,13 @@ impl DurablePeer {
                 membership_roles::encode(&policy.promotions, policy.roles.as_deref()),
             ))
         };
-        self.checkpoint_payload_at(
+        self.checkpoint_payload_at_inner(
             DEFERRED_SNAPSHOT.to_vec(),
             None,
             index,
             configuration,
             self.checkpoint_policy.total(),
+            defer_if_busy,
         )
     }
     /// Whether a follower needs a newer application image, including after a log trim or a
@@ -3840,6 +3913,7 @@ impl DurablePeer {
         }
         self.membership_recovered()?;
         self.tick_witness_commit();
+        self.recycle_flushed_if_due()?;
         self.tick_replica_contacts();
         self.expire_read_deadlines()?;
         let startup_held = self.raw.raft.state == StateRole::Follower
@@ -3872,9 +3946,17 @@ impl DurablePeer {
             self.snapshot_flights.clear();
         }
         let term = self.term();
-        self.stream
+        let mut expired = self
+            .stream
             .tick(term, self.raw.raft.state == StateRole::Leader);
-        let mut expired = Vec::new();
+        if self.checkpoint_inactivity_tick.is_some() {
+            for id in &expired {
+                self.snapshot_flights.remove(id);
+            }
+        } else {
+            expired.clear();
+        }
+        let completion_timeout = self.checkpoint_inactivity_tick.unwrap_or(10);
         self.snapshot_flights.retain(|id, (sent_term, _, ticks)| {
             if *sent_term != term {
                 return false;
@@ -3884,7 +3966,7 @@ impl DurablePeer {
                 return true;
             }
             *ticks += 1;
-            if *ticks >= 10 {
+            if *ticks >= completion_timeout {
                 expired.push(*id);
                 false
             } else {
@@ -4458,6 +4540,17 @@ impl DurablePeer {
         configuration: Option<(ConfState, Vec<u8>)>,
         applied_bytes: u128,
     ) -> Result<(), RaftError> {
+        self.checkpoint_payload_at_inner(data, payload, index, configuration, applied_bytes, false)
+    }
+    fn checkpoint_payload_at_inner(
+        &mut self,
+        data: Vec<u8>,
+        payload: Option<Arc<checkpoint_file::Blob>>,
+        index: u64,
+        configuration: Option<(ConfState, Vec<u8>)>,
+        applied_bytes: u128,
+        defer_if_busy: bool,
+    ) -> Result<(), RaftError> {
         self.healthy()?;
         if data.len() > MAX_CHECKPOINT_BYTES
             || !self.application_settled()
@@ -4466,6 +4559,11 @@ impl DurablePeer {
             || self.pending_restore.is_some()
             || self.applied_index() == 0
         {
+            // A deadline can become Ready after an automatic eligibility check.
+            // No publication has started: keep the growth budget due and retry.
+            if defer_if_busy && data.len() <= MAX_CHECKPOINT_BYTES {
+                return Ok(());
+            }
             return Err(invalid(
                 "checkpoint requires a settled applied state within the snapshot bound",
             ));
@@ -5480,6 +5578,7 @@ impl DurablePeer {
             } else {
                 output.clear();
             }
+            self.recycle_flushed_if_due()?;
             Ok(output)
         }
         .await;
@@ -6989,7 +7088,7 @@ mod tests {
     // A spawned child can briefly retain another thread's file locks before
     // exec closes inherited descriptors. Keep process creation exclusive with
     // these WAL fixtures; ordinary file tests can still run together.
-    static PROCESS_FIXTURE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    pub(super) static PROCESS_FIXTURE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     #[derive(Default)]
     struct VectoredProbe {
@@ -8138,6 +8237,17 @@ mod tests {
         let Some(path) = std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_WAL") else {
             return;
         };
+        if std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_RECOVER").is_some() {
+            let _peer = DurablePeer::open_with_tuning(
+                options(PathBuf::from(path)),
+                PeerTuning {
+                    open_mode: PeerOpenMode::RecoverFromCheckpoint,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            panic!("checkpoint recovery crash hook did not run");
+        }
         let mut peer = DurablePeer::open(options(PathBuf::from(path))).unwrap();
         peer.process_ready(|_, _| Ok(())).unwrap();
         let size: usize = std::env::var("MATRIXRAFT_CHECKPOINT_TEST_SIZE")
@@ -8156,6 +8266,117 @@ mod tests {
             peer.checkpoint(bytes).unwrap();
         }
         panic!("checkpoint crash hook did not run");
+    }
+    #[test]
+    fn checkpoint_recovery_process_crashes_preserve_replay_floors() {
+        use std::cell::RefCell;
+        let _fixture = PROCESS_FIXTURE.write().unwrap();
+        for format in 0..3 {
+            let mut phases = vec!["before_sync", "before_publish", "after_publish"];
+            if format == 1 {
+                phases.push("during_write");
+            } else if format == 2 {
+                phases.push("after_payload_sync");
+            }
+            for phase in phases {
+                let directory = tempfile::tempdir().unwrap();
+                let wal = directory.path().join("peer.wal");
+                let config = options(wal.clone());
+                let mut peer = DurablePeer::open_with_tuning(
+                    config.clone(),
+                    PeerTuning {
+                        open_mode: PeerOpenMode::CreateNew { applied_index: 0 },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                peer.campaign().unwrap();
+                peer.process_ready(|_, _| Ok(())).unwrap();
+                for value in 1..=2u64 {
+                    peer.propose(value.to_be_bytes().to_vec()).unwrap();
+                    peer.process_ready(|_, _| Ok(())).unwrap();
+                }
+                let length = match format {
+                    0 => 16,
+                    1 => 5 * 1024 * 1024,
+                    _ => 8192,
+                };
+                let mut image = vec![0; length];
+                image[..8].copy_from_slice(&1u64.to_be_bytes());
+                image[8..16].copy_from_slice(&2u64.to_be_bytes());
+                if format == 2 {
+                    peer.checkpoint_from_reader(&mut image.as_slice(), length as u64)
+                        .unwrap();
+                } else {
+                    peer.checkpoint(image.clone()).unwrap();
+                }
+                for value in 3..=4u64 {
+                    peer.propose(value.to_be_bytes().to_vec()).unwrap();
+                    peer.process_ready(|_, _| Ok(())).unwrap();
+                }
+                let floor = peer.applied_index();
+                peer.set_flushed_index(floor).unwrap();
+                drop(peer);
+                let original = std::fs::read(&wal).unwrap();
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "peer_runtime::tests::checkpoint_crash_child",
+                        "--ignored",
+                        "--nocapture",
+                    ])
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_PHASE", phase)
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_WAL", &wal)
+                    .env("MATRIXRAFT_CHECKPOINT_TEST_RECOVER", "1")
+                    .output()
+                    .unwrap();
+                assert!(child.status.success(), "{format} {phase}: {child:?}");
+                assert!(String::from_utf8_lossy(&child.stdout).contains("CHECKPOINT_CRASH_REACHED"));
+                if phase != "after_publish" {
+                    assert_eq!(std::fs::read(&wal).unwrap(), original);
+                }
+                let mut peer = DurablePeer::open_with_tuning(
+                    config,
+                    PeerTuning {
+                        open_mode: PeerOpenMode::OpenExisting,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let reset = phase == "after_publish";
+                assert_eq!(peer.flushed_index().unwrap(), if reset { 0 } else { floor });
+                let values = RefCell::new(if reset {
+                    Vec::new()
+                } else {
+                    vec![1u64, 2, 3, 4]
+                });
+                let mut restored = false;
+                peer.process_ready_with_snapshot_reader(
+                    |_, data| {
+                        if !data.is_empty() {
+                            values
+                                .borrow_mut()
+                                .push(u64::from_be_bytes(data.try_into().unwrap()));
+                        }
+                        Ok(())
+                    },
+                    |_, reader, length| {
+                        assert_eq!(length, image.len() as u64);
+                        let mut bytes = Vec::new();
+                        reader.read_to_end(&mut bytes).unwrap();
+                        assert_eq!(bytes, image);
+                        *values.borrow_mut() = vec![1, 2];
+                        restored = true;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(restored, reset);
+                assert_eq!(values.borrow().as_slice(), [1, 2, 3, 4]);
+                assert_eq!(peer.applied_index(), floor);
+                peer.capture_log_reader().unwrap().verify().unwrap();
+            }
+        }
     }
     #[test]
     fn checkpoint_process_crashes_preserve_old_or_new_complete_history() {
@@ -8200,6 +8421,7 @@ mod tests {
                     "--ignored",
                     "--nocapture",
                 ])
+                .env_remove("MATRIXRAFT_CHECKPOINT_TEST_RECOVER")
                 .env("MATRIXRAFT_CHECKPOINT_TEST_PHASE", phase)
                 .env("MATRIXRAFT_CHECKPOINT_TEST_WAL", &wal)
                 .env("MATRIXRAFT_CHECKPOINT_TEST_SIZE", size.to_string())
@@ -10144,6 +10366,108 @@ mod tests {
             assert_eq!(peer.stream.send_capacity, limit);
             assert!(peer.stream.frame_all_sends);
         }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_validates_before_storage_and_can_change_on_reopen() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let opts = options(root.path().join("peer.wal"));
+        for ticks in [0, usize::MAX / 2 + 1, usize::MAX] {
+            assert!(DurablePeer::open_with_tuning(
+                opts.clone(),
+                PeerTuning {
+                    checkpoint_inactivity_tick: Some(ticks),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+            assert!(!opts.wal_path.exists());
+            assert!(!opts.wal_path.with_extension("runtime.lock").exists());
+        }
+        for ticks in [None, Some(1), Some(300), Some(usize::MAX / 2)] {
+            let peer = DurablePeer::open_with_tuning(
+                opts.clone(),
+                PeerTuning {
+                    checkpoint_inactivity_tick: ticks,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(peer.checkpoint_inactivity_tick, ticks);
+            assert_eq!(peer.stream.inactivity_tick, ticks.unwrap_or(100));
+        }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_bounds_final_response_waits_without_changing_defaults() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for window in [None, Some(3), Some(300)] {
+            let mut peer = DurablePeer::open_with_tuning(
+                options(root.path().join(format!("peer-{window:?}.wal"))),
+                PeerTuning {
+                    checkpoint_inactivity_tick: window,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            peer.campaign().unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            peer.snapshot_flights.insert(2, (peer.term(), 1, 0));
+            for _ in 1..window.unwrap_or(10) {
+                peer.tick().unwrap();
+                assert!(peer.snapshot_flights.contains_key(&2));
+            }
+            peer.tick().unwrap();
+            assert!(peer.snapshot_flights.is_empty());
+        }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_releases_failed_streams_without_a_second_wait() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut peer = DurablePeer::open_with_tuning(
+            options(root.path().join("peer.wal")),
+            PeerTuning {
+                checkpoint_inactivity_tick: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        let term = peer.term();
+        peer.snapshot_flights.insert(2, (term, 1, 0));
+        peer.stream
+            .start(Message {
+                from: 1,
+                to: 2,
+                term,
+                msg_type: MessageType::MsgSnapshot as i32,
+                snapshot: Some(Snapshot {
+                    data: vec![7; 16],
+                    metadata: Some(SnapshotMetadata {
+                        index: 1,
+                        term,
+                        conf_state: Some(ConfState {
+                            voters: vec![1],
+                            ..Default::default()
+                        }),
+                    }),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        for _ in 0..2 {
+            peer.tick().unwrap();
+            assert!(peer.stream.sending_to(2));
+            assert!(peer.snapshot_flights.contains_key(&2));
+        }
+        peer.tick().unwrap();
+        assert!(!peer.stream.sending_to(2));
+        assert!(!peer.snapshot_flights.contains_key(&2));
     }
 
     #[test]

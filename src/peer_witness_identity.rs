@@ -50,11 +50,11 @@ impl Identity {
         };
         role.bootstrap_witnesses.sort_unstable();
         if permitted.is_empty()
-            || permitted.len() > 64
+            || permitted.len() > membership::MAX_MEMBERS
             || permitted.contains(&0)
             || permitted.windows(2).any(|pair| pair[0] >= pair[1])
             || !permitted.contains(&options.node_id)
-            || options.voters.len() > 7
+            || options.voters.len() > membership::MAX_MEMBERS
             || options.voters.iter().any(|id| !permitted.contains(id))
             || role.bootstrap_witnesses.len() >= options.voters.len()
             || role

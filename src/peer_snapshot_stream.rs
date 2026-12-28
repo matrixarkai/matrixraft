@@ -347,7 +347,7 @@ struct Sending {
     offset: usize,
     sent_until: usize,
     ticks: u8,
-    idle: u8,
+    idle: usize,
     ready: bool,
     locally_deferred: bool,
     probe_ready: bool,
@@ -363,7 +363,7 @@ struct Receiving {
     file: File,
     staged: Option<(tempfile::TempPath, Vec<u8>)>,
     length: u64,
-    idle: u8,
+    idle: usize,
 }
 impl Receiving {
     fn append(&mut self, bytes: &[u8]) -> std::io::Result<()> {
@@ -498,6 +498,7 @@ pub(super) struct Stream {
     pub(super) received_payload: Option<Arc<checkpoint_file::Blob>>,
     sending: BTreeMap<u64, Sending>,
     pub(super) send_capacity: usize,
+    pub(super) inactivity_tick: usize,
     pub(super) pipeline_file_fragments: bool,
     pub(super) frame_all_sends: bool,
     pub(super) packet_reserve: usize,
@@ -528,6 +529,7 @@ impl Stream {
             spool_directory,
             sending: BTreeMap::new(),
             send_capacity: 1,
+            inactivity_tick: 100,
             pipeline_file_fragments: false,
             frame_all_sends: false,
             packet_reserve: 0,
@@ -777,7 +779,9 @@ impl Stream {
         );
         Ok(true)
     }
-    pub(super) fn tick(&mut self, term: u64, leader: bool) {
+    pub(super) fn tick(&mut self, term: u64, leader: bool) -> Vec<u64> {
+        let mut expired = Vec::new();
+        let retry_tick = (self.inactivity_tick / 2).clamp(1, 10) as u8;
         if self
             .inline_credit
             .as_ref()
@@ -785,14 +789,17 @@ impl Stream {
         {
             self.inline_credit = None;
         }
-        self.sending.retain(|_, sending| {
+        self.sending.retain(|to, sending| {
             sending.ticks += 1;
             if !sending.locally_deferred {
                 sending.idle += 1;
             }
-            if !leader || sending.identity.term != term || sending.idle >= 100 {
+            if !leader || sending.identity.term != term {
                 return false;
-            } else if sending.ticks >= 10 {
+            } else if sending.idle >= self.inactivity_tick {
+                expired.push(*to);
+                return false;
+            } else if sending.ticks >= retry_tick {
                 sending.sent_until = sending.offset;
                 sending.ready = true;
                 sending.probe_ready = true;
@@ -802,7 +809,7 @@ impl Stream {
         });
         if let Some(receiving) = &mut self.receiving {
             receiving.idle += 1;
-            if receiving.identity.term < term || receiving.idle >= 100 {
+            if receiving.identity.term < term || receiving.idle >= self.inactivity_tick {
                 self.receiving = None;
             }
         }
@@ -812,6 +819,7 @@ impl Stream {
         if self.ack.as_ref().is_some_and(|s| s.term < term) {
             self.ack = None;
         }
+        expired
     }
     pub(super) fn has_send_ready(&self) -> bool {
         self.sending
@@ -1288,6 +1296,110 @@ mod tests {
             .unwrap()
             .voters = vec![1, 2, 3, 4, 5];
         image
+    }
+
+    #[test]
+    fn checkpoint_inactivity_expires_each_silent_sender_at_its_own_boundary() {
+        let mut sender = Stream::default();
+        sender.inactivity_tick = 3;
+        sender.send_capacity = 2;
+        sender.start(fanout_message(2)).unwrap();
+        sender.start(fanout_message(3)).unwrap();
+        for _ in 0..2 {
+            assert!(sender.tick(4, true).is_empty());
+        }
+        let ack = sender.sending[&2].identity.acknowledgment(0);
+        assert!(!sender.acknowledge(&ack));
+        assert_eq!(sender.tick(4, true), vec![3]);
+        assert!(sender.sending_to(2));
+        assert!(sender.tick(4, true).is_empty());
+        assert_eq!(sender.tick(4, true), vec![2]);
+        assert!(sender.sending.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_inactivity_supports_windows_above_a_byte_counter() {
+        let mut sender = Stream::default();
+        sender.inactivity_tick = 300;
+        sender.start(message()).unwrap();
+        for _ in 0..299 {
+            assert!(sender.tick(4, true).is_empty());
+            assert!(sender.sending_to(2));
+        }
+        assert_eq!(sender.tick(4, true), vec![2]);
+        sender.start(message()).unwrap();
+        assert!(sender.tick(5, false).is_empty());
+        assert!(sender.sending.is_empty());
+    }
+
+    #[test]
+    fn checkpoint_inactivity_discards_only_uncommitted_receive_staging() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sender = Stream::default();
+        let mut receiver = Stream::new(root.path().to_path_buf());
+        receiver.inactivity_tick = 3;
+        sender.start(message()).unwrap();
+        let first = fragment(&mut sender);
+        assert!(receiver
+            .receive(first.clone(), &[1, 2, 3])
+            .unwrap()
+            .is_none());
+        for _ in 0..2 {
+            assert!(receiver.tick(4, false).is_empty());
+            assert!(receiver.receiving.is_some());
+        }
+        receiver.receive_probe(&first);
+        for _ in 0..2 {
+            assert!(receiver.tick(4, false).is_empty());
+            assert!(receiver.receiving.is_some());
+        }
+        assert!(receiver.tick(4, false).is_empty());
+        assert!(receiver.receiving.is_none());
+        assert!(receiver.completed.is_none());
+        assert!(receiver.received_payload.is_none());
+        assert!(receiver.receive(first, &[1, 2, 3]).unwrap().is_none());
+        assert_eq!(
+            receiver.receiving.as_ref().unwrap().length,
+            SNAPSHOT_FRAGMENT_BYTES as u64
+        );
+    }
+
+    #[test]
+    fn checkpoint_inactivity_keeps_quota_pauses_alive_with_short_probe_windows() {
+        let mut sender = Stream::default();
+        let mut receiver = Stream::default();
+        sender.inactivity_tick = 3;
+        receiver.inactivity_tick = 3;
+        let send = quota(SNAPSHOT_FRAGMENT_BYTES as u64);
+        sender.set_limiters(Some(Arc::clone(&send)), None).unwrap();
+        sender.start(message()).unwrap();
+        receiver.receive(fragment(&mut sender), &[1, 2, 3]).unwrap();
+        sender.acknowledge(&fragment(&mut receiver));
+        let mut probes = 0;
+        for _ in 0..30 {
+            assert!(sender.tick(4, true).is_empty());
+            assert!(receiver.tick(4, false).is_empty());
+            for packet in sender.packets(1).unwrap() {
+                let envelope = Packet::decode(packet.bytes.as_slice()).unwrap();
+                let probe = Fragment::decode(envelope.message).unwrap();
+                assert!(probe.ack && probe.data.is_empty());
+                receiver.receive_probe(&probe);
+                assert!(!sender.acknowledge(&fragment(&mut receiver)));
+                probes += 1;
+            }
+        }
+        assert!(probes >= 15);
+        assert_eq!(sender.sending[&2].offset, SNAPSHOT_FRAGMENT_BYTES);
+        assert_eq!(
+            receiver.receiving.as_ref().unwrap().length,
+            SNAPSHOT_FRAGMENT_BYTES as u64
+        );
+        send.lock()
+            .unwrap()
+            .refill_bytes(SNAPSHOT_FRAGMENT_BYTES as u64);
+        receiver.receive(fragment(&mut sender), &[1, 2, 3]).unwrap();
+        assert!(!sender.acknowledge(&fragment(&mut receiver)));
+        assert_eq!(sender.sending[&2].offset, 2 * SNAPSHOT_FRAGMENT_BYTES);
     }
 
     #[test]

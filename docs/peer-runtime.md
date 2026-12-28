@@ -5,6 +5,55 @@ API hosts one voter per instance, backed by a pinned raft-rs core. The existing
 `RaftCluster` and `NodeRuntime` APIs continue to model a peer group locally; they
 must not be used as evidence that remote peers voted or persisted an entry.
 
+**Background peer hosting**
+
+`PeerHost` connects independent peers to the existing `Driver` ticker and bounded
+worker pool. `DriverOptions` controls a fixed number of workers, per-group queue
+depth, command batch count/bytes, and tick interval. No worker is created per peer.
+Queue, batch, and interval budgets must be positive.
+
+Register an already opened `DurablePeer`, a `PeerReadyHandler`, and a
+`PeerPacketDispatch`. The Ready handler owns the application's existing apply,
+restore, or asynchronous completion logic and returns the peer's outbound packets.
+It runs during initial recovery before the first command, after command batches,
+and on periodic ticks even without client traffic. Asynchronous completion workers
+can call `PeerHostHandle::wake` to request an earlier pass. Retry pacing and
+bounded application work remain the handler's responsibility.
+When a Ready pass advances application and still has pending work, it rearms
+the worker for the next bounded pass. A zero-progress retry waits for other
+activity or a scheduled tick rather than spinning an idle worker.
+
+The ticker queues work; it never performs journal I/O or application work.
+Pending ticks coalesce when a worker is busy. Scheduling does not promise a hard
+wall-clock deadline: blocking callbacks delay their assigned worker's groups.
+Callbacks should return promptly or delegate I/O. Packet dispatch runs outside
+the peer lock and must enqueue delivery without waiting for remote replies.
+Dispatch errors report the destinations unreachable, allowing normal retries;
+only actual incoming peer packets can acknowledge votes or log entries.
+
+`PeerHostHandle::submit(bytes, command)` admits a command into its bounded queue
+and returns a `PeerHostRequest`. The byte charge controls the worker's batching
+budget, not a quota on memory captured by caller-owned closures. Queue refusal
+happens before execution. `wait` and `wait_timeout` return the command's result;
+admission or a returned proposal position is not a committed-write acknowledgement.
+Use the peer's existing receipts for consensus completion. A wait timeout or a
+dropped request does not cancel an already queued command. Blocking waits and host
+lifecycle operations are rejected inside worker callbacks; those callbacks may
+submit additional work without waiting for it.
+
+`remove` closes admission, waits for active tick/worker callbacks, discards queued
+commands, and drops the peer and application handler. Stale handles cannot submit
+to a replacement registration with the same identity. Holding only an old host
+handle does not retain the storage lock; captured readers and host-owned tasks
+retain their existing lifetime contracts. Fatal Ready errors and callback panics
+fence their registration without stopping other groups on the shared worker.
+
+`stop` joins host threads and immediately stops all registrations. For graceful
+application draining, submit `begin_shutdown`, keep servicing the peer until
+`poll_shutdown` succeeds, then remove it. Dropping the host normally performs the
+same immediate stop. A drop originating inside a worker callback defers cleanup
+to a control thread so that callback cannot wait for itself.
+
 `open_with_tuning` accepts `PeerTuning` for heartbeat and election ticks,
 pre-vote, quorum checking, replication message bytes, in-flight messages, and
 uncommitted payload bytes. `open_with_membership_and_tuning` applies the same
@@ -16,6 +65,50 @@ in-flight counts are 1 through 65,536, and the uncommitted budget must cover the
 message budget. Election ticks cannot exceed half the platform's maximum `usize`.
 Read confirmation continues to use quorum-safe mode even if quorum-based leader
 step-down is disabled.
+
+**Storage lifecycle**
+
+`PeerTuning::open_mode` states the intent of one open attempt. It applies to plain,
+membership-enabled, and role-aware constructors:
+
+- `PeerOpenMode::OpenOrCreate` retains the default behavior and journal bytes.
+- `PeerOpenMode::CreateNew { applied_index: 0 }` atomically creates fresh storage
+  and rejects existing storage, including an empty or damaged journal. Concurrent
+  creators cannot both initialize the same path.
+- `PeerOpenMode::OpenExisting` requires a journal. A missing journal is an error,
+  not permission to initialize another group.
+- `PeerOpenMode::RecoverFromCheckpoint` requires a real retained application
+  image, restores it, and replays its retained suffix even if the old application
+  had reported a later flush floor. A deferred log marker is not an image.
+
+Choose `OpenExisting` rather than reusing `CreateNew` when reopening storage.
+The directory must already exist, and all handles holding the old peer's storage
+lock must be dropped first. A missing-path rejection creates neither a journal
+nor a runtime lock. A required-image rejection does not repair an incomplete tail.
+
+A nonzero `CreateNew { applied_index }` starts a new group above an application
+base the host already holds durably. It does not import an arbitrary existing
+Raft history or manufacture application state. The base and its bootstrap
+membership are persisted together in the initial journal frame, at storage term
+one; later positions are established by real consensus. The terminal two `u64`
+positions are not accepted as a base. Reopening skips that application base and
+replays later committed entries. No restore callback receives the deferred base.
+
+There is no transferable application image until the host captures one. A lower
+follower waits for a real image: `snapshot_wanted()` requests capture, and
+`checkpoint` can replace the deferred base at the same index. New entries still
+require actual remote acknowledgments. Bootstrap voters must agree on the
+application history represented by the configured base.
+
+Checkpoint recovery durably removes the old flush floor before returning a peer
+or permitting a restore callback. When a floor exists, this uses atomic journal
+replacement, retaining the checkpoint payload, complete log suffix, term, and vote.
+Its startup I/O and staging cost follow the retained suffix. Even a crash before
+the first callback cannot leave a later ordinary reopen skipping required replay.
+Membership recovery also starts at the checkpoint and replays later configuration
+changes. Successful restoration is still required before application progress or
+quorum reads can be reported. Normal open behavior is unchanged, and these modes
+introduce no new packet or journal encoding.
 
 `PeerTuning::max_pending_campaign_receipts` optionally admits 1 through 65,536
 campaign completions. `None` disables the receipt APIs without changing ordinary
@@ -877,10 +970,24 @@ payload is released when its last send finishes or expires. Choose a concurrency
 limit that fits the host's memory and descriptor budget, and prefer file-backed
 checkpoints for large fan-out.
 
-A sender advances from an aligned cumulative prefix acknowledgment and retries after ten local
-ticks. Without local admission deferral or matching receiver acknowledgments, an
-outgoing transfer expires after 100 ticks. Partial receives expire after 100
-ticks without matching data or keepalive traffic. A receiver that
+A sender advances from an aligned cumulative prefix acknowledgment. By default,
+retries occur after ten local ticks, an outgoing transfer expires after 100 ticks
+without local admission deferral or matching receiver acknowledgments, and partial
+receives expire after 100 ticks without matching data or keepalive traffic.
+`PeerTuning::checkpoint_inactivity_tick` optionally sets a positive host-tick
+window for each transfer and the subsequent wait for an installation response.
+The supported maximum is half `usize::MAX`; `None` retains the existing 100-tick
+transfer and 10-tick installation-response windows. This tuning is local and may
+change on reopen without changing the journal or packets.
+
+With a configured window, an expired outgoing transfer immediately releases its
+slot and notifies consensus of failure, allowing a later retry. Probe intervals
+are at most ten ticks and at most half the configured window, rounded down to a
+minimum of one tick. Local send-quota deferral pauses the sender's inactivity
+clock; valid keepalive responses refresh it without acknowledging new bytes.
+No timeout interrupts an owned file-finalization worker or publishes partial
+application state. Expiry requires host ticks, not wall-clock polling alone.
+A receiver that
 restarts requests retransmission from offset zero. If only the outgoing attempt
 expires, a retry can use the receiver's retained prefix after its first duplicate
 fragment, without replaying the rest of that prefix. Routing, term, image identity,
@@ -1167,6 +1274,33 @@ background timer is created. This policy changes neither quorum activity nor
 commitment, voting, replication retries, or read confirmation. A replica returning
 after its retained history was trimmed still needs the host's real application
 checkpoint when `snapshot_wanted()` is raised.
+
+## Automatic Flushed-Log Recycling
+
+`PeerTuning::wal_recycle_after_bytes` opts into automatic recycling after a logical
+WAL growth threshold (1 byte through 512 MiB). The default `None` leaves trimming
+manual. Ready processing and host ticks attempt a trim at settled boundaries;
+pending application work, recovery, quorum reads, and shutdown defer it. Hosts
+must still report genuinely durable application state with `set_flushed_index`.
+The trim cannot pass that floor or `replication_retention_index()`. Silent
+replicas continue to protect their history unless their configured inactivity
+window expires. Without a safe forward boundary, recycling waits.
+
+Each successful checkpoint replacement resets the growth budget to its new logical
+length, including retained entries. A large retained suffix therefore does not
+cause rewrites every idle poll. Reopening counts the existing logical WAL toward
+the threshold; changing or disabling this tuning on reopen changes no wire format.
+Zero-filled spare capacity is not charged. A marker trim does not satisfy the
+separate byte policy for capturing real application images.
+
+This is not a disk quota or a new segmented storage format. Recycling still
+rewrites the retained suffix through atomic checkpoint replacement, with its
+normal durability barrier and directory sync. It can block the worker performing
+Ready or tick work. The existing 512 MiB logical journal limit remains; hosts must
+drive progress, release completed reads, and supply durable floors early enough.
+A returning replica below the trimmed boundary still needs a real application
+checkpoint when `snapshot_wanted()` is raised. Replacement I/O failure fences the
+peer and returns an error rather than returning that Ready's outbound packets.
 
 ## Reserving disk ahead of the log (opt-in, Linux)
 
@@ -1669,8 +1803,11 @@ lost votes or make identity reuse safe.
 
 New groups may use `DurablePeer::open_with_membership(options, permitted)`.
 Supply the same sorted inventory of at most 64 nonzero unique IDs to every peer,
-including all bootstrap voters and future learners. Bootstrap groups have one to
-seven voters. The inventory, bootstrap voters, group and local ID are bound into
+including all bootstrap voters and future learners. Bootstrap and committed voter
+sets may use the full inventory, up to 64 voters. Upgrade every peer and recovery
+reader before exceeding seven voters. The accepted member count increases without
+changing packet or journal encodings; older readers retain their smaller limit.
+The inventory, bootstrap voters, group and local ID are bound into
 every binary protobuf WAL record. Keep these options unchanged on every reopen.
 This API does not migrate an existing fixed-membership WAL. Fixed-mode readers,
 older runtimes and a changed inventory refuse membership-enabled history.
@@ -1703,7 +1840,7 @@ operations on the application worker and use this replacement sequence:
    then commit another `LeaveJoint`. Removing a learner needs no joint phase.
 
 Only one configuration proposal may be pending. While joint, only `LeaveJoint`
-is admitted. The last voter cannot be removed, and promotion beyond seven voters
+is admitted. The last voter cannot be removed, and promotion beyond 64 voters
 is refused. A leader removed from both voter sets steps down and refuses writes
 and campaigns. Every applied configuration invalidates outstanding read tokens;
 start a fresh quorum-confirmed read under the new membership.
@@ -1731,7 +1868,7 @@ and no configuration change or handoff is pending. Promotion and its automatic j
 votes from both majorities. A timeout never promotes a disconnected learner.
 
 `membership().automatic_learners` lists committed learners awaiting promotion.
-Only one promotion is proposed at a time; seven voters remains the limit. Intent
+Only one promotion is proposed at a time; the 64-identity inventory bounds voters. Intent
 survives leadership changes, journal replay, inline and file checkpoints, and
 staged captures installed after later membership changes. Removing a learner
 cancels its intent. Ordinary `AddLearner` remains manual. Proposal acceptance
@@ -1787,7 +1924,7 @@ voter through explicit joint consensus. After its initial entry applies, complet
 `LeaveJoint`; `propose_membership_auto` and its tracked variant schedule that exit
 automatically. Tracked automatic membership completes only after the joint exit
 and ordered application. Both old and new majorities remain necessary. The
-seven-voter limit includes witnesses, and each voter set must retain a data voter.
+64-voter limit includes witnesses, and each voter set must retain a data voter.
 
 As with learner admission, a checkpoint predating the new member cannot seed it.
 When `membership_checkpoint_needed()` becomes true, capture a fresh image after
@@ -1834,7 +1971,7 @@ with `Remove` without changing the data voting set.
 
 `SetWitnessVoting(true)` restores active witnesses to voting through another
 joint transition. Re-enabling requires capacity for every active witness under
-the seven-voter limit. The permitted inventory bounds nonvoting replicas. A group
+the 64-voter limit. The permitted inventory also bounds nonvoting replicas. A group
 without active witnesses can still record this policy for future joins. Repeating
 a setting reconfirms it through consensus without changing replica identities.
 

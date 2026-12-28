@@ -145,7 +145,10 @@ impl DurablePeer {
         tail = &tail[1..];
         let length = take_canonical_varint(&mut tail)
             .ok_or_else(|| invalid("invalid witness role length"))?;
-        if length != tail.len() as u64 || length > 128 || tail.first() != Some(&8) {
+        if length != tail.len() as u64
+            || length != (4 + identity.wire_bootstrap().len()) as u64
+            || tail.first() != Some(&8)
+        {
             return Err(invalid("invalid witness role trailer"));
         }
         tail = &tail[1..];
@@ -236,6 +239,150 @@ mod tests {
             })
             .collect();
         (directory, peers)
+    }
+
+    #[test]
+    fn inventory_sized_quorums_bind_long_witness_trailers_to_the_exact_bootstrap_identity() {
+        let _fixture = super::super::tests::PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let ids: Vec<_> = (u64::MAX - 64..u64::MAX).collect();
+        let options = PeerOptions {
+            group_id: 83,
+            node_id: ids[0],
+            voters: ids.clone(),
+            wal_path: root.path().join("data.wal"),
+        };
+        let sender = DurablePeer::open_with_roles(
+            options.clone(),
+            ids.clone(),
+            PeerRoles {
+                local: PeerRole::Data,
+                bootstrap_witnesses: ids[1..].to_vec(),
+            },
+        )
+        .unwrap();
+        let receiver = DurablePeer::open_with_roles(
+            PeerOptions {
+                node_id: ids[1],
+                wal_path: root.path().join("witness.wal"),
+                ..options
+            },
+            ids.clone(),
+            PeerRoles {
+                local: PeerRole::Witness,
+                bootstrap_witnesses: ids[1..].to_vec(),
+            },
+        )
+        .unwrap();
+        assert!(
+            sender
+                .store
+                .witness_identity
+                .as_ref()
+                .unwrap()
+                .wire_bootstrap()
+                .len()
+                > 128
+        );
+        let message = Message {
+            from: ids[0],
+            to: ids[1],
+            term: 1,
+            msg_type: MessageType::MsgHeartbeat as i32,
+            ..Default::default()
+        };
+        let mut bytes = sender.encode_witness_message(&message).unwrap();
+        let (version, group, payload) = receiver.decode_witness_input(&bytes).unwrap();
+        assert_eq!((version, group), (1, 83));
+        assert_eq!(Message::decode(payload).unwrap(), message);
+        *bytes.last_mut().unwrap() ^= 1;
+        assert!(receiver.decode_witness_input(&bytes).is_err());
+        *bytes.last_mut().unwrap() ^= 1;
+        bytes.push(0);
+        assert!(receiver.decode_witness_input(&bytes).is_err());
+    }
+
+    #[test]
+    fn inventory_sized_quorums_toggle_eight_witnesses_and_recover_committed_roles() {
+        let _fixture = super::super::tests::PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            (1..=9)
+                .map(|id| {
+                    DurablePeer::open_with_roles_and_tuning(
+                        PeerOptions {
+                            group_id: 83,
+                            node_id: id,
+                            voters: (1..=9).collect(),
+                            wal_path: root.path().join(format!("{id}.wal")),
+                        },
+                        (1..=9).collect(),
+                        PeerRoles {
+                            local: if id == 1 {
+                                PeerRole::Data
+                            } else {
+                                PeerRole::Witness
+                            },
+                            bootstrap_witnesses: (2..=9).collect(),
+                        },
+                        PeerTuning {
+                            bootstrap_witness_voting_disabled: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut peers = open();
+        let mut state = State::default();
+        drive(&mut peers, &mut state, None);
+        peers[0].campaign().unwrap();
+        drive(&mut peers, &mut state, None);
+        assert!(peers[0].is_leader());
+        peers[0].propose(vec![11]).unwrap();
+        drive(&mut peers, &mut state, None);
+        peers[0]
+            .propose_membership_auto(MembershipChange::SetWitnessVoting(true))
+            .unwrap();
+        drive(&mut peers, &mut state, None);
+        ticks(&mut peers, &mut state, 0, None, 4);
+        for peer in &peers {
+            assert_eq!(peer.membership().voters, (1..=9).collect::<Vec<_>>());
+            assert!(peer.membership().witness_voting);
+            assert!(peer.membership().outgoing_voters.is_empty());
+        }
+        peers[0].propose(vec![12]).unwrap();
+        drive(&mut peers, &mut state, None);
+        assert_eq!(state.applied[&1], vec![vec![11], vec![12]]);
+        for id in 2..=9 {
+            assert!(state.applied[&id].is_empty());
+        }
+        drop(peers);
+        let mut peers = open();
+        state = State::default();
+        drive(&mut peers, &mut state, None);
+        for peer in &peers {
+            assert_eq!(peer.membership().voters.len(), 9);
+            assert!(peer.membership().witness_voting);
+        }
+        peers[0].campaign().unwrap();
+        drive(&mut peers, &mut state, None);
+        assert!(peers[0].is_leader());
+        peers[0]
+            .propose_membership_auto(MembershipChange::SetWitnessVoting(false))
+            .unwrap();
+        drive(&mut peers, &mut state, None);
+        ticks(&mut peers, &mut state, 0, None, 4);
+        for peer in &peers {
+            assert_eq!(peer.membership().voters, vec![1]);
+            assert_eq!(
+                peer.membership().nonvoting_witnesses,
+                (2..=9).collect::<Vec<_>>()
+            );
+            assert!(!peer.membership().witness_voting);
+            assert!(peer.membership().outgoing_voters.is_empty());
+        }
     }
 
     fn add_witness(peers: &mut [DurablePeer], state: &mut State) {
