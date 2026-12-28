@@ -183,11 +183,11 @@ pub struct PeerTuning {
     /// Optional inactivity window for checkpoint transfers and final installation
     /// responses, in host ticks. None retains the existing phase-specific windows.
     pub checkpoint_inactivity_tick: Option<usize>,
-    /// Optional applied encoded-entry byte threshold for due capture requests.
-    /// None keeps captures entirely manual. This is not a journal size cap.
+    /// Optional nonzero `u64` applied encoded-entry byte threshold for due capture
+    /// requests. None keeps captures entirely manual. This is not a journal size cap.
     pub checkpoint_after_bytes: Option<u64>,
     /// Optional logical WAL growth threshold for automatic flushed-log recycling,
-    /// 1 byte through 512 MiB. Ready processing and ticks attempt recycling only
+    /// 1 byte through `u64::MAX`. Ready processing and ticks attempt recycling only
     /// at settled application/read boundaries, up to the durable flushed index
     /// and protected replicas' acknowledged positions. None keeps recycling manual.
     /// This is a hint, not a size cap: blocked retention may keep growing the WAL.
@@ -311,12 +311,8 @@ impl PeerTuning {
             || self
                 .max_inflight_apply_tasks
                 .is_some_and(|limit| !(1..=64).contains(&limit))
-            || self
-                .checkpoint_after_bytes
-                .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
-            || self
-                .wal_recycle_after_bytes
-                .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
+            || self.checkpoint_after_bytes == Some(0)
+            || self.wal_recycle_after_bytes == Some(0)
             || self
                 .wal_segment_bytes
                 .is_some_and(|bytes| !(4096..=WAL_LIMIT).contains(&bytes))

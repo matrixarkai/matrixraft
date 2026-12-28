@@ -57,18 +57,16 @@ fn due_peer(options: PeerOptions, limit: u64) -> DurablePeer {
 fn due_captures_validate_thresholds_and_count_the_exact_replayed_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path(), "peer.wal");
-    for limit in [0, 512 * 1024 * 1024 + 1] {
-        assert!(DurablePeer::open_with_tuning(
-            opts.clone(),
-            PeerTuning {
-                checkpoint_after_bytes: Some(limit),
-                ..Default::default()
-            }
-        )
-        .is_err());
-        assert!(!opts.wal_path.exists());
-        assert!(!opts.wal_path.with_extension("runtime.lock").exists());
-    }
+    assert!(DurablePeer::open_with_tuning(
+        opts.clone(),
+        PeerTuning {
+            checkpoint_after_bytes: Some(0),
+            ..Default::default()
+        }
+    )
+    .is_err());
+    assert!(!opts.wal_path.exists());
+    assert!(!opts.wal_path.with_extension("runtime.lock").exists());
     let mut peer = elected(opts.clone());
     apply(&mut peer, 7);
     assert!(peer.prepare_checkpoint_if_due().unwrap().is_none());
@@ -96,6 +94,50 @@ fn due_captures_validate_thresholds_and_count_the_exact_replayed_prefix() {
             peer.prepare_checkpoint_if_due().unwrap().is_some(),
             limit == bytes
         );
+    }
+}
+
+#[test]
+fn wide_capture_and_recycle_budgets_survive_both_journal_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    for segmented in [false, true] {
+        for limit in [512 * 1024 * 1024 + 1, u64::MAX] {
+            let opts = options(dir.path(), &format!("large-{segmented}-{limit}.wal"));
+            let settings = PeerTuning {
+                checkpoint_after_bytes: Some(limit),
+                wal_recycle_after_bytes: Some(limit),
+                wal_segment_bytes: segmented.then_some(4096),
+                ..Default::default()
+            };
+            let mut peer = DurablePeer::open_with_tuning(opts.clone(), settings).unwrap();
+            peer.campaign().unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            apply(&mut peer, 7);
+            assert!(peer.prepare_checkpoint_if_due().unwrap().is_none());
+            let index = peer.applied_index();
+            let entries = peer
+                .capture_log_reader()
+                .unwrap()
+                .entries(1, index + 1, None)
+                .unwrap();
+            peer.set_flushed_index(index).unwrap();
+            peer.process_ready(|_, _| panic!("no application is pending"))
+                .unwrap();
+            assert!(peer.persisted_wal_bytes().unwrap() < limit);
+            drop(peer);
+            let mut peer = DurablePeer::open_with_tuning(opts, settings).unwrap();
+            assert_eq!(peer.applied_index(), index);
+            peer.process_ready(|_, _| panic!("durable entries must not replay"))
+                .unwrap();
+            assert!(peer.prepare_checkpoint_if_due().unwrap().is_none());
+            assert_eq!(
+                peer.capture_log_reader()
+                    .unwrap()
+                    .entries(1, index + 1, None)
+                    .unwrap(),
+                entries
+            );
+        }
     }
 }
 

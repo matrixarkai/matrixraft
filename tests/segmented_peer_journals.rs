@@ -250,7 +250,7 @@ fn segmented_journals_cross_the_legacy_capacity_and_recycle_with_bounded_cache()
     let config = options(dir.path(), "large.wal");
     let settings = PeerTuning {
         wal_segment_bytes: Some(4 * 1024 * 1024),
-        wal_recycle_after_bytes: Some(4 * 1024 * 1024),
+        wal_recycle_after_bytes: Some(513 * 1024 * 1024),
         max_log_cache_bytes: Some(2 * 1024 * 1024),
         ..Default::default()
     };
@@ -278,6 +278,7 @@ fn segmented_journals_cross_the_legacy_capacity_and_recycle_with_bounded_cache()
     }
     assert_eq!(count, 520);
     assert!(peer.persisted_wal_bytes().unwrap() > 512 * 1024 * 1024);
+    assert!(peer.persisted_wal_bytes().unwrap() > settings.wal_recycle_after_bytes.unwrap());
     assert!(data_files(&config.wal_path).len() > 128);
     drop(peer);
     let mut peer = DurablePeer::open_with_tuning(
@@ -310,6 +311,7 @@ fn segmented_journals_cross_the_legacy_capacity_and_recycle_with_bounded_cache()
     }
     assert_eq!(recovered, 520);
     assert!(peer.persisted_wal_bytes().unwrap() > 512 * 1024 * 1024);
+    assert!(peer.persisted_wal_bytes().unwrap() > settings.wal_recycle_after_bytes.unwrap());
     let floor = peer.applied_index() - 8;
     save(&dir.path().join("application.count"), &512u64.to_be_bytes());
     peer.set_flushed_index(floor).unwrap();

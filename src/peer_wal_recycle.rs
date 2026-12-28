@@ -78,23 +78,27 @@ mod tests {
     }
 
     #[test]
-    fn invalid_recycle_thresholds_are_refused_before_storage() {
+    fn zero_recycle_threshold_is_refused_before_storage() {
         let _fixture = PROCESS_FIXTURE.read().unwrap();
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(PeerTuning::default().wal_recycle_after_bytes, None);
-        for bytes in [0, WAL_LIMIT + 1, u64::MAX] {
-            let config = options(dir.path().join(format!("{bytes}.wal")));
-            assert!(DurablePeer::open_with_tuning(
-                config,
-                PeerTuning {
-                    wal_recycle_after_bytes: Some(bytes),
-                    ..Default::default()
-                }
-            )
-            .is_err());
-        }
+        let config = options(dir.path().join("zero.wal"));
+        assert!(DurablePeer::open_with_tuning(
+            config,
+            PeerTuning {
+                wal_recycle_after_bytes: Some(0),
+                ..Default::default()
+            }
+        )
+        .is_err());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
-        for bytes in [1, WAL_LIMIT] {
+        for bytes in [
+            1,
+            WAL_LIMIT,
+            WAL_LIMIT + 1,
+            32 * 1024 * 1024 * 1024 * 1024,
+            u64::MAX,
+        ] {
             let config = options(dir.path().join(format!("valid-{bytes}.wal")));
             DurablePeer::open_with_tuning(
                 config,
@@ -104,6 +108,34 @@ mod tests {
                 },
             )
             .unwrap();
+        }
+    }
+
+    #[test]
+    fn large_recycle_budgets_do_not_wrap_or_trim_early() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for bytes in [WAL_LIMIT + 1, u64::MAX] {
+            let config = options(dir.path().join(format!("large-{bytes}.wal")));
+            let settings = PeerTuning {
+                wal_recycle_after_bytes: Some(bytes),
+                wal_segment_bytes: Some(4096),
+                ..Default::default()
+            };
+            let mut peer = leader(&config, settings);
+            write(&mut peer, 20);
+            let floor = peer.applied_index();
+            peer.set_flushed_index(floor).unwrap();
+            settle(&mut peer);
+            assert_eq!(peer.store.first_index().unwrap(), 1);
+            drop(peer);
+            let mut peer = DurablePeer::open_with_tuning(config, settings).unwrap();
+            assert_eq!(peer.applied_index(), floor);
+            for _ in 0..4 {
+                peer.tick().unwrap();
+                settle(&mut peer);
+            }
+            assert_eq!(peer.store.first_index().unwrap(), 1);
         }
     }
 

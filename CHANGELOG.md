@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Durable-peer checkpoint and flushed-log recycling byte budgets accept every
+  nonzero `u64` value. Budgets above 512 MiB no longer fail validation; journal
+  capacity, segment geometry, and checkpoint payload limits remain unchanged.
 - `RaftError::Busy` is a new variant for a request refused because a bounded
   resource is full or a leadership transfer is pending (read tokens, proposal or
   campaign receipts, the durable log cache, a pending transfer, the uncommitted
