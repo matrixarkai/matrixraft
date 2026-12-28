@@ -6,6 +6,8 @@ use raft_core::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, MessageType,
 };
 
+pub(super) const MAX_MEMBERS: usize = 64;
+
 /// One membership operation. Acceptance is not a commit acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MembershipChange {
@@ -68,7 +70,7 @@ pub(super) fn decode_promotions(
     let policy = PromotionPolicy::decode(bytes).map_err(invalid)?;
     if policy.version != 1
         || policy.targets.is_empty()
-        || policy.targets.len() > 64
+        || policy.targets.len() > MAX_MEMBERS
         || policy.targets.windows(2).any(|w| w[0] >= w[1])
         || policy.targets.iter().any(|id| !conf.learners.contains(id))
         || policy.encode_to_vec() != bytes
@@ -116,8 +118,8 @@ pub(super) fn validate_conf(conf: &ConfState, permitted: &[u64]) -> Result<(), R
         }
     }
     if sets[0].is_empty()
-        || sets[0].len() > 7
-        || sets[1].len() > 7
+        || sets[0].len() > MAX_MEMBERS
+        || sets[1].len() > MAX_MEMBERS
         || !sets[0].is_disjoint(&sets[2])
         || !sets[1].is_disjoint(&sets[2])
         || !sets[0].is_disjoint(&sets[3])
@@ -190,7 +192,7 @@ impl DurablePeer {
     ) -> Result<Self, RaftError> {
         permitted.sort_unstable();
         if permitted.is_empty()
-            || permitted.len() > 64
+            || permitted.len() > MAX_MEMBERS
             || permitted.contains(&0)
             || permitted.windows(2).any(|w| w[0] == w[1])
             || !permitted.contains(&options.node_id)
@@ -361,7 +363,7 @@ impl DurablePeer {
                         return Err(invalid("a witness cannot be promoted to a data voter"));
                     }
                     if !state.learners.contains(&id)
-                        || state.voters.len() >= 7
+                        || state.voters.len() >= MAX_MEMBERS
                         || self
                             .raw
                             .raft
@@ -383,7 +385,7 @@ impl DurablePeer {
                         || state.voters.contains(&id)
                         || state.learners.contains(&id)
                         || state.witnesses.contains(&id)
-                        || (!roles.witness_voting_disabled && state.voters.len() >= 7)
+                        || (!roles.witness_voting_disabled && state.voters.len() >= MAX_MEMBERS)
                     {
                         return Err(invalid("witness addition requires an unused witness identity and voter capacity"));
                     }
@@ -520,7 +522,7 @@ impl DurablePeer {
             return None;
         }
         let state = self.membership();
-        if !state.outgoing_voters.is_empty() || state.voters.len() >= 7 {
+        if !state.outgoing_voters.is_empty() || state.voters.len() >= MAX_MEMBERS {
             return None;
         }
         self.automatic_learners.iter().copied().find(|id| {
@@ -591,6 +593,25 @@ impl DurablePeer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_sized_quorums_validate_full_joint_sets_without_relaxing_membership_rules() {
+        let ids: Vec<_> = (1..=64).collect();
+        let mut conf = ConfState {
+            voters: ids.clone(),
+            voters_outgoing: ids.clone(),
+            auto_leave: true,
+            ..Default::default()
+        };
+        assert!(validate_conf(&conf, &ids).is_ok());
+        conf.learners.push(64);
+        assert!(validate_conf(&conf, &ids).is_err());
+        conf.learners.clear();
+        conf.voters.push(65);
+        assert!(validate_conf(&conf, &(1..=65).collect::<Vec<_>>()).is_err());
+        conf.voters.clear();
+        assert!(validate_conf(&conf, &ids).is_err());
+    }
 
     #[test]
     fn automatic_learner_policy_requires_canonical_committed_learners() {

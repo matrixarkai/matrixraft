@@ -1705,8 +1705,11 @@ lost votes or make identity reuse safe.
 
 New groups may use `DurablePeer::open_with_membership(options, permitted)`.
 Supply the same sorted inventory of at most 64 nonzero unique IDs to every peer,
-including all bootstrap voters and future learners. Bootstrap groups have one to
-seven voters. The inventory, bootstrap voters, group and local ID are bound into
+including all bootstrap voters and future learners. Bootstrap and committed voter
+sets may use the full inventory, up to 64 voters. Upgrade every peer and recovery
+reader before exceeding seven voters. The accepted member count increases without
+changing packet or journal encodings; older readers retain their smaller limit.
+The inventory, bootstrap voters, group and local ID are bound into
 every binary protobuf WAL record. Keep these options unchanged on every reopen.
 This API does not migrate an existing fixed-membership WAL. Fixed-mode readers,
 older runtimes and a changed inventory refuse membership-enabled history.
@@ -1739,7 +1742,7 @@ operations on the application worker and use this replacement sequence:
    then commit another `LeaveJoint`. Removing a learner needs no joint phase.
 
 Only one configuration proposal may be pending. While joint, only `LeaveJoint`
-is admitted. The last voter cannot be removed, and promotion beyond seven voters
+is admitted. The last voter cannot be removed, and promotion beyond 64 voters
 is refused. A leader removed from both voter sets steps down and refuses writes
 and campaigns. Every applied configuration invalidates outstanding read tokens;
 start a fresh quorum-confirmed read under the new membership.
@@ -1767,7 +1770,7 @@ and no configuration change or handoff is pending. Promotion and its automatic j
 votes from both majorities. A timeout never promotes a disconnected learner.
 
 `membership().automatic_learners` lists committed learners awaiting promotion.
-Only one promotion is proposed at a time; seven voters remains the limit. Intent
+Only one promotion is proposed at a time; the 64-identity inventory bounds voters. Intent
 survives leadership changes, journal replay, inline and file checkpoints, and
 staged captures installed after later membership changes. Removing a learner
 cancels its intent. Ordinary `AddLearner` remains manual. Proposal acceptance
@@ -1823,7 +1826,7 @@ voter through explicit joint consensus. After its initial entry applies, complet
 `LeaveJoint`; `propose_membership_auto` and its tracked variant schedule that exit
 automatically. Tracked automatic membership completes only after the joint exit
 and ordered application. Both old and new majorities remain necessary. The
-seven-voter limit includes witnesses, and each voter set must retain a data voter.
+64-voter limit includes witnesses, and each voter set must retain a data voter.
 
 As with learner admission, a checkpoint predating the new member cannot seed it.
 When `membership_checkpoint_needed()` becomes true, capture a fresh image after
@@ -1870,7 +1873,7 @@ with `Remove` without changing the data voting set.
 
 `SetWitnessVoting(true)` restores active witnesses to voting through another
 joint transition. Re-enabling requires capacity for every active witness under
-the seven-voter limit. The permitted inventory bounds nonvoting replicas. A group
+the 64-voter limit. The permitted inventory also bounds nonvoting replicas. A group
 without active witnesses can still record this policy for future joins. Repeating
 a setting reconfirms it through consensus without changing replica identities.
 

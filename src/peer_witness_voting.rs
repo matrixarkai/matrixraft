@@ -20,7 +20,7 @@ pub(super) fn valid_shape(change: &ConfChangeV2) -> bool {
     let Some(enabled) = target(change) else {
         return false;
     };
-    (1..=7).contains(&change.changes.len())
+    (1..=membership::MAX_MEMBERS).contains(&change.changes.len())
         && change
             .changes
             .windows(2)
@@ -65,7 +65,7 @@ pub(super) fn changes(
             } as i32,
         })
         .collect();
-    if enabled && conf.voters.len() + changes.len() > 7 {
+    if enabled && conf.voters.len() + changes.len() > membership::MAX_MEMBERS {
         return Err(invalid("witness voting exceeds voter capacity"));
     }
     // A stable data identity also carries policy changes in groups without witnesses.
@@ -209,14 +209,21 @@ mod tests {
     #[test]
     fn reenabling_voting_respects_capacity_and_no_witness_groups_persist_policy() {
         let mut history = history();
-        history.witnesses = (3..=8).collect();
+        history.witnesses = (3..=65).collect();
         history.witness_voting_disabled = true;
+        let excessive = ConfState {
+            voters: vec![1, 2],
+            learners: (3..=65).collect(),
+            ..Default::default()
+        };
+        assert!(proposal(&history, &excessive, true, true).is_err());
+        history.witnesses = (3..=8).collect();
         let conf = ConfState {
             voters: vec![1, 2],
             learners: (3..=8).collect(),
             ..Default::default()
         };
-        assert!(proposal(&history, &conf, true, true).is_err());
+        assert!(proposal(&history, &conf, true, true).is_ok());
         let repeated = proposal(&history, &conf, false, true).unwrap();
         assert_eq!(repeated.changes.len(), 1);
         history.apply(&repeated, &conf).unwrap();
@@ -234,6 +241,102 @@ mod tests {
         let change = proposal(&history, &conf, true, true).unwrap();
         history.apply(&change, &conf).unwrap();
         assert!(!history.witness_voting_disabled);
+    }
+
+    #[test]
+    fn inventory_sized_quorums_encode_full_width_witness_changes_inside_existing_limits() {
+        let ids: Vec<_> = (u64::MAX - 64..u64::MAX).collect();
+        let identity = witness_identity::Identity::from_role(
+            Some(witness_identity::OpenRole {
+                local_witness: false,
+                bootstrap_witnesses: ids[1..].to_vec(),
+            }),
+            &PeerOptions {
+                group_id: 37,
+                node_id: ids[0],
+                voters: ids.clone(),
+                wal_path: PathBuf::new(),
+            },
+            &ids,
+        )
+        .unwrap();
+        let mut history = membership_roles::History {
+            data: BTreeSet::from([ids[0]]),
+            witnesses: ids[1..].iter().copied().collect(),
+            witness_voting_disabled: false,
+        };
+        let mut conf = ConfState {
+            voters: ids.clone(),
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            let change = proposal(&history, &conf, enabled, true).unwrap();
+            assert_eq!(change.changes.len(), 64);
+            assert!(valid_shape(&change));
+            let entry = Entry {
+                entry_type: EntryType::EntryConfChangeV2 as i32,
+                data: change.encode_to_vec(),
+                ..Default::default()
+            };
+            assert!(entry.data.len() <= 1024);
+            assert_eq!(
+                membership::decode_change_for(&entry, &ids, &identity).unwrap(),
+                change
+            );
+            history.apply(&change, &conf).unwrap();
+            conf = if enabled {
+                ConfState {
+                    voters: ids.clone(),
+                    ..Default::default()
+                }
+            } else {
+                ConfState {
+                    voters: vec![ids[0]],
+                    learners: ids[1..].to_vec(),
+                    ..Default::default()
+                }
+            };
+            membership::validate_conf(&conf, &ids).unwrap();
+            let bytes = membership_roles::encode(&BTreeSet::new(), Some(&history));
+            assert!(bytes.len() <= 4096);
+            assert_eq!(
+                *membership_roles::decode(&bytes, &conf, &ids, &identity)
+                    .unwrap()
+                    .roles
+                    .unwrap(),
+                history
+            );
+            if enabled {
+                let joint = ConfState {
+                    voters_outgoing: ids.clone(),
+                    auto_leave: true,
+                    ..conf.clone()
+                };
+                let floor = flushed_membership::encode_policy(10, 0, joint.clone(), bytes.clone());
+                assert!(floor.len() <= 4096);
+                let (recovered, policy) =
+                    flushed_membership::decode_with_roles(&floor, 10, &ids, &identity).unwrap();
+                assert_eq!(recovered, joint);
+                assert_eq!(*policy.roles.unwrap(), history);
+                let message = Message {
+                    from: ids[0],
+                    to: ids[1],
+                    term: 2,
+                    msg_type: MessageType::MsgSnapshot as i32,
+                    context: bytes,
+                    snapshot: Some(Snapshot {
+                        data: Vec::new(),
+                        metadata: Some(SnapshotMetadata {
+                            index: 10,
+                            term: 1,
+                            conf_state: Some(joint),
+                        }),
+                    }),
+                    ..Default::default()
+                };
+                assert!(message.encoded_len() <= 4096);
+            }
+        }
     }
 
     #[test]

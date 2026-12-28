@@ -3402,7 +3402,7 @@ impl DurablePeer {
             || unique.contains(&0)
             || unique.len() != options.voters.len()
             || unique.is_empty()
-            || (!permitted.is_empty() && unique.len() > 7)
+            || (!permitted.is_empty() && unique.len() > membership::MAX_MEMBERS)
             || (permitted.is_empty() && !unique.contains(&options.node_id))
         {
             return Err(invalid("invalid peer identity or voter set"));
