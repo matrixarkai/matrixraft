@@ -5,6 +5,55 @@ API hosts one voter per instance, backed by a pinned raft-rs core. The existing
 `RaftCluster` and `NodeRuntime` APIs continue to model a peer group locally; they
 must not be used as evidence that remote peers voted or persisted an entry.
 
+**Background peer hosting**
+
+`PeerHost` connects independent peers to the existing `Driver` ticker and bounded
+worker pool. `DriverOptions` controls a fixed number of workers, per-group queue
+depth, command batch count/bytes, and tick interval. No worker is created per peer.
+Queue, batch, and interval budgets must be positive.
+
+Register an already opened `DurablePeer`, a `PeerReadyHandler`, and a
+`PeerPacketDispatch`. The Ready handler owns the application's existing apply,
+restore, or asynchronous completion logic and returns the peer's outbound packets.
+It runs during initial recovery before the first command, after command batches,
+and on periodic ticks even without client traffic. Asynchronous completion workers
+can call `PeerHostHandle::wake` to request an earlier pass. Retry pacing and
+bounded application work remain the handler's responsibility.
+When a Ready pass advances application and still has pending work, it rearms
+the worker for the next bounded pass. A zero-progress retry waits for other
+activity or a scheduled tick rather than spinning an idle worker.
+
+The ticker queues work; it never performs journal I/O or application work.
+Pending ticks coalesce when a worker is busy. Scheduling does not promise a hard
+wall-clock deadline: blocking callbacks delay their assigned worker's groups.
+Callbacks should return promptly or delegate I/O. Packet dispatch runs outside
+the peer lock and must enqueue delivery without waiting for remote replies.
+Dispatch errors report the destinations unreachable, allowing normal retries;
+only actual incoming peer packets can acknowledge votes or log entries.
+
+`PeerHostHandle::submit(bytes, command)` admits a command into its bounded queue
+and returns a `PeerHostRequest`. The byte charge controls the worker's batching
+budget, not a quota on memory captured by caller-owned closures. Queue refusal
+happens before execution. `wait` and `wait_timeout` return the command's result;
+admission or a returned proposal position is not a committed-write acknowledgement.
+Use the peer's existing receipts for consensus completion. A wait timeout or a
+dropped request does not cancel an already queued command. Blocking waits and host
+lifecycle operations are rejected inside worker callbacks; those callbacks may
+submit additional work without waiting for it.
+
+`remove` closes admission, waits for active tick/worker callbacks, discards queued
+commands, and drops the peer and application handler. Stale handles cannot submit
+to a replacement registration with the same identity. Holding only an old host
+handle does not retain the storage lock; captured readers and host-owned tasks
+retain their existing lifetime contracts. Fatal Ready errors and callback panics
+fence their registration without stopping other groups on the shared worker.
+
+`stop` joins host threads and immediately stops all registrations. For graceful
+application draining, submit `begin_shutdown`, keep servicing the peer until
+`poll_shutdown` succeeds, then remove it. Dropping the host normally performs the
+same immediate stop. A drop originating inside a worker callback defers cleanup
+to a control thread so that callback cannot wait for itself.
+
 `open_with_tuning` accepts `PeerTuning` for heartbeat and election ticks,
 pre-vote, quorum checking, replication message bytes, in-flight messages, and
 uncommitted payload bytes. `open_with_membership_and_tuning` applies the same

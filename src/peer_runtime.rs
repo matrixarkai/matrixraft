@@ -28,6 +28,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "peer_host.rs"]
+mod host;
+pub use host::{PeerHost, PeerHostHandle, PeerHostRequest, PeerPacketDispatch, PeerReadyHandler};
+
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::MetadataExt;
 
