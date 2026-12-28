@@ -3761,7 +3761,8 @@ impl DurablePeer {
                 .map_or(self.raw.raft.raft_log.applied, |pipeline| pipeline.safe())
         }
     }
-    /// Current persisted WAL file length, excluding checkpoint payload files.
+    /// Current persisted WAL record-stream length, excluding checkpoint payload
+    /// files, manifests, spare capacity, and pinned older generations.
     /// Updated by successful Ready persistence and checkpoint replacement;
     /// admitted proposals alone do not change it. No filesystem query is made.
     /// A failed peer refuses the value because its final write may be partial.

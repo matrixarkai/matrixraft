@@ -1268,6 +1268,8 @@ every recovery reader before enabling this format; older readers refuse it.
 The record encodings, peer identity checks, and compact watermark offsets are
 unchanged. Logical record bytes can exceed the single-file 512 MiB bound, up to
 32 TiB and 65,536 segments. Segment targets are not disk quotas.
+Set `max_log_cache_bytes` when retaining large histories: segmentation alone does
+not bound resident entry memory.
 
 Rotation truncates only unused spare capacity and synchronizes the sealed prefix
 before creating a later segment. Recovery rejects missing or shortened sealed
@@ -1308,11 +1310,12 @@ the threshold; changing or disabling this tuning on reopen changes no wire forma
 Zero-filled spare capacity is not charged. A marker trim does not satisfy the
 separate byte policy for capturing real application images.
 
-This is not a disk quota or a new segmented storage format. Recycling still
+This policy is not a disk quota. With either layout, recycling still
 rewrites the retained suffix through atomic checkpoint replacement, with its
 normal durability barrier and directory sync. It can block the worker performing
-Ready or tick work. The existing 512 MiB logical journal limit remains; hosts must
-drive progress, release completed reads, and supply durable floors early enough.
+Ready or tick work. Single-file journals retain their 512 MiB logical limit;
+segmented journals have the bounds described above. Hosts must drive progress,
+release completed reads, and supply durable floors early enough.
 A returning replica below the trimmed boundary still needs a real application
 checkpoint when `snapshot_wanted()` is raised. Replacement I/O failure fences the
 peer and returns an error rather than returning that Ready's outbound packets.
