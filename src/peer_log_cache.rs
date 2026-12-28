@@ -217,7 +217,12 @@ impl PeerStorage {
             state.reader = None;
         } else if replaced || state.reader.is_none() {
             state.reader = Some(PeerLogReader {
-                file: File::open(&options.wal_path).map_err(storage_error)?,
+                file: self
+                    .journal_reader
+                    .lock()
+                    .unwrap()
+                    .open(&options.wal_path, length)
+                    .map_err(storage_error)?,
                 length,
                 first,
                 last,
@@ -229,6 +234,7 @@ impl PeerStorage {
                 index: self.current_log_index(),
             });
         } else if let Some(reader) = state.reader.as_mut() {
+            reader.file.set_read_length(length);
             reader.length = length;
             reader.first = first;
             reader.last = last;

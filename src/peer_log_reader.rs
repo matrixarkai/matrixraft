@@ -55,7 +55,7 @@ impl EntryView {
 /// Appends are excluded by the captured length; checkpoint replacement leaves
 /// this descriptor attached to the previous generation.
 pub struct PeerLogReader {
-    pub(super) file: File,
+    pub(super) file: JournalFile,
     pub(super) length: u64,
     pub(super) first: u64,
     pub(super) last: u64,
@@ -434,7 +434,7 @@ impl PeerLogReader {
     fn read_record(
         identity: &Identity<'_>,
         offset: u64,
-        input: &mut std::io::Take<&mut File>,
+        input: &mut std::io::Take<&mut JournalFile>,
         remaining: &mut u64,
         bytes: &mut prost::bytes::BytesMut,
         validation: &mut Vec<u8>,
@@ -697,7 +697,7 @@ mod tests {
         }
         let length = file.metadata().unwrap().len();
         let reader = PeerLogReader {
-            file: File::open(path).unwrap(),
+            file: File::open(path).unwrap().into(),
             length,
             first: 1,
             last,
@@ -874,7 +874,7 @@ mod tests {
         for longer_first in [true, false] {
             let (root, mut long) = fixture(&records, 9);
             let mut short = PeerLogReader {
-                file: File::open(root.path().join("log")).unwrap(),
+                file: File::open(root.path().join("log")).unwrap().into(),
                 length: prefix,
                 first: 1,
                 last: 6,

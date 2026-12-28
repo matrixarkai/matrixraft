@@ -75,6 +75,7 @@ jobs:
           cargo test --locked --features peer-runtime --test peer_process_transport
           cargo test --locked --features peer-runtime --test peer_host
           cargo test --locked --features peer-runtime --test peer_host_process
+          cargo test --locked --features peer-runtime --test segmented_peer_journals
           cargo test --locked --features peer-runtime --test file_peer_checkpoints
           set -o pipefail
           cargo test --locked --features peer-runtime --test file_peer_checkpoints file_checkpoints_above_the_inline_limit_restore_without_full_payload_buffers -- --exact --ignored --nocapture | tee /tmp/file-checkpoint-large.log

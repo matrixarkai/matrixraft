@@ -58,6 +58,11 @@ mod commands;
 #[path = "peer_flushed_membership.rs"]
 mod flushed_membership;
 pub use commands::PeerProposalOptions;
+#[cfg(test)]
+#[path = "peer_journal_crash_tests.rs"]
+mod journal_crash_tests;
+#[path = "peer_journal_file.rs"]
+mod journal_file;
 #[path = "peer_read_deadlines.rs"]
 mod read_deadlines;
 #[path = "peer_read_lease_fence.rs"]
@@ -69,6 +74,7 @@ mod startup_hold;
 #[path = "peer_wal_recycle.rs"]
 mod wal_recycle;
 pub use append_reorder::AppendReorderTuning;
+use journal_file::JournalFile;
 pub use read_deadlines::{PeerReadStatus, PeerReadTicket};
 #[path = "peer_proposal_receipts.rs"]
 mod proposal_receipts;
@@ -186,6 +192,10 @@ pub struct PeerTuning {
     /// and protected replicas' acknowledged positions. None keeps recycling manual.
     /// This is a hint, not a size cap: blocked retention may keep growing the WAL.
     pub wal_recycle_after_bytes: Option<u64>,
+    /// Optional record-aligned journal segment target, 4 KiB through 512 MiB.
+    /// Selects segmented storage for new journals and checkpoint replacements.
+    /// Existing segmented journals retain their format when this is None.
+    pub wal_segment_bytes: Option<u64>,
     /// Optional WAL preallocation chunk, 4 KiB through 512 MiB. When set, the journal reserves
     /// disk blocks ahead of its end in chunks of at least this size, so appends write into space
     /// that is already allocated. The file length stays the logical length of the log, so
@@ -259,6 +269,7 @@ impl Default for PeerTuning {
             checkpoint_inactivity_tick: None,
             checkpoint_after_bytes: None,
             wal_recycle_after_bytes: None,
+            wal_segment_bytes: None,
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
             compact_commit_watermarks: false,
@@ -306,6 +317,9 @@ impl PeerTuning {
             || self
                 .wal_recycle_after_bytes
                 .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
+            || self
+                .wal_segment_bytes
+                .is_some_and(|bytes| !(4096..=WAL_LIMIT).contains(&bytes))
             || self
                 .transfer_timeout_tick
                 .is_some_and(|ticks| ticks == 0 || ticks > usize::MAX / 2)
@@ -1143,6 +1157,7 @@ fn batch(options: &PeerOptions, hs: Option<&HardState>, entries: &[Entry]) -> Wa
 }
 #[derive(Clone)]
 struct PeerStorage {
+    journal_reader: Arc<Mutex<journal_file::ReaderSource>>,
     witness_identity: Option<Arc<witness_identity::Identity>>,
     cache: log_cache::Cache,
     max_disk_replicate_entries: Option<usize>,
@@ -1759,7 +1774,7 @@ fn install_decoded_with_scratch(
     Ok(())
 }
 /// One past the last nonzero byte in `[from, to)` of the file, or `from` when all of it is zero.
-fn zero_scan(file: &mut File, from: u64, to: u64) -> Result<u64, RaftError> {
+fn zero_scan(file: &mut JournalFile, from: u64, to: u64) -> Result<u64, RaftError> {
     file.seek(SeekFrom::Start(from)).map_err(storage_error)?;
     let mut buffer = vec![0u8; 1 << 20];
     let mut at = from;
@@ -1777,19 +1792,21 @@ fn zero_scan(file: &mut File, from: u64, to: u64) -> Result<u64, RaftError> {
 }
 /// Write zeros over `[from, to)`, extending the file if it ends earlier, and make them durable
 /// before anything relies on them. The file cursor does not move.
-fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
+fn zero_range(file: &mut JournalFile, from: u64, to: u64) -> Result<(), RaftError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::FileExt;
         static ZERO_BUFFER: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
         let zeros = ZERO_BUFFER.get_or_init(|| vec![0; 1 << 20].into_boxed_slice());
+        let position = file.stream_position().map_err(storage_error)?;
+        file.seek(SeekFrom::Start(from)).map_err(storage_error)?;
         let mut at = from;
         while at < to {
             let want = ((to - at) as usize).min(zeros.len());
-            file.write_all_at(&zeros[..want], at)
-                .map_err(storage_error)?;
+            file.write_all(&zeros[..want]).map_err(storage_error)?;
             at += want as u64;
         }
+        file.seek(SeekFrom::Start(position))
+            .map_err(storage_error)?;
         file.sync_data().map_err(storage_error)
     }
     #[cfg(not(unix))]
@@ -1801,6 +1818,7 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     }
 }
 struct Journal {
+    segment_bytes: Option<u64>,
     recycle_base: u64,
     compact_configuration_digest: Option<u64>,
     ready_record_buffer: Vec<u8>,
@@ -1828,7 +1846,7 @@ struct Journal {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     reserve_chunk: u64,
     permitted: Vec<u64>,
-    file: File,
+    file: JournalFile,
     #[cfg(target_os = "linux")]
     file_device: u64,
     _lock: Arc<File>,
@@ -1870,7 +1888,14 @@ impl Journal {
         self.barriers = self.barriers.saturating_add(1);
         #[cfg(target_os = "linux")]
         if let Some(shared) = &self.shared_durability {
-            return shared.sync(&self.file);
+            let result = match self.file.single_file() {
+                Some(file) => shared.sync(file),
+                None => shared.sync_filesystem(),
+            };
+            if result.is_ok() {
+                self.file.mark_synced();
+            }
+            return result;
         }
         self.file.sync_all().map_err(storage_error)
     }
@@ -1881,13 +1906,14 @@ impl Journal {
         store: &PeerStorage,
         zero_chunk: u64,
     ) -> Result<Self, RaftError> {
-        Self::open_with_mode(options, store, zero_chunk, PeerOpenMode::OpenOrCreate)
+        Self::open_with_mode(options, store, zero_chunk, PeerOpenMode::OpenOrCreate, None)
     }
     fn open_with_mode(
         options: &PeerOptions,
         store: &PeerStorage,
         zero_chunk: u64,
         mode: PeerOpenMode,
+        segment_bytes: Option<u64>,
     ) -> Result<Self, RaftError> {
         let path = &options.wal_path;
         mode.check_path(path)?;
@@ -1908,7 +1934,7 @@ impl Journal {
         if lock_existed && !existed {
             return Err(storage_error("peer WAL is missing beside its runtime lock"));
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(mode == PeerOpenMode::OpenOrCreate)
@@ -1918,7 +1944,13 @@ impl Journal {
             .map_err(storage_error)?;
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         let metadata = file.metadata().map_err(storage_error)?;
-        let length = metadata.len();
+        if existed && metadata.len() == 0 {
+            return Err(storage_error("existing peer WAL is empty"));
+        }
+        let mut file = JournalFile::open(file, path, segment_bytes, true).map_err(storage_error)?;
+        *store.journal_reader.lock().unwrap() = file.reader_source();
+        let segment_bytes = segment_bytes.or(file.segment_bytes());
+        let length = file.len().map_err(storage_error)?;
         if existed && length == 0 {
             return Err(storage_error("existing peer WAL is empty"));
         }
@@ -1934,9 +1966,9 @@ impl Journal {
         // The file of a zero-tail journal is longer than its log, by at most one fill chunk.
         if length
             > if chain {
-                WAL_LIMIT.saturating_mul(2)
+                file.limit().saturating_mul(2)
             } else {
-                WAL_LIMIT
+                file.limit()
             }
         {
             return Err(storage_error("peer WAL exceeds size limit"));
@@ -2133,7 +2165,7 @@ impl Journal {
             // not followed by the rest of the one that was lost.
             let residue = zero_scan(&mut file, offset, length)?;
             if residue > offset {
-                zero_range(&file, offset, residue)?;
+                zero_range(&mut file, offset, residue)?;
             }
             file.seek(SeekFrom::Start(offset)).map_err(storage_error)?;
         } else {
@@ -2152,6 +2184,7 @@ impl Journal {
         .and_then(|f| f.sync_all())
         .map_err(storage_error)?;
         let mut journal = Self {
+            segment_bytes,
             recycle_base: 0,
             compact_configuration_digest: None,
             ready_record_buffer: Vec::new(),
@@ -2192,6 +2225,10 @@ impl Journal {
             journal.append(&initial)?;
         }
         store.refresh_cache(options, journal.length, false)?;
+        journal
+            .file
+            .cleanup(&options.wal_path)
+            .map_err(storage_error)?;
         Ok(journal)
     }
     fn rewrite(
@@ -2220,7 +2257,10 @@ impl Journal {
             .map_err(storage_error)?;
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
+        let file = JournalFile::open(file, &options.wal_path, self.segment_bytes, true)
+            .map_err(storage_error)?;
         let mut replacement = Journal {
+            segment_bytes: self.segment_bytes,
             recycle_base: 0,
             compact_configuration_digest: self.compact_configuration_digest,
             ready_record_buffer: Vec::new(),
@@ -2350,6 +2390,7 @@ impl Journal {
         // The replacement was synced above, which is one more barrier, and the count is of the
         // peer's lifetime, so it carries over instead of restarting with the new file.
         let barriers = self.barriers.saturating_add(1);
+        let retirement = self.file.retirement();
         *self = replacement;
         self.barriers = barriers;
         #[cfg(test)]
@@ -2364,6 +2405,9 @@ impl Journal {
         )
         .and_then(|directory| directory.sync_all())
         .map_err(storage_error)?;
+        if let Some(retirement) = retirement {
+            retirement.retire();
+        }
         Ok(())
     }
     // A Ready can accumulate many independently bounded append packets. Its
@@ -2460,12 +2504,14 @@ impl Journal {
                 bytes = bytes.saturating_add(overhead + state.encoded_len() as u64);
             }
         }
-        if self.length.saturating_add(bytes) > WAL_LIMIT {
+        if self.length.saturating_add(bytes) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
         }
-        self.reserve(bytes)?;
+        if self.file.segment_bytes().is_none() {
+            self.reserve(bytes)?;
+        }
         if !prefix.hard_state.is_empty() {
             self.write_record(&prefix)?;
         }
@@ -2551,12 +2597,14 @@ impl Journal {
             }
         }
         // Refuse a bound violation before writing even a valid prefix.
-        if self.length.saturating_add(bytes) > WAL_LIMIT {
+        if self.length.saturating_add(bytes) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
         }
-        self.reserve(bytes)?;
+        if self.file.segment_bytes().is_none() {
+            self.reserve(bytes)?;
+        }
         if !prefix.hard_state.is_empty() {
             self.write_record(&prefix)?;
         }
@@ -2596,9 +2644,12 @@ impl Journal {
     /// has been written, is still paid by the write that needs it.
     fn prefill(&mut self) -> Result<(), RaftError> {
         if self.chain && self.zero_chunk != 0 {
-            let target = self.length.saturating_add(self.zero_chunk);
+            let target = self
+                .length
+                .saturating_add(self.zero_chunk)
+                .min(self.file.allocation_limit());
             if target > self.physical {
-                zero_range(&self.file, self.physical, target)?;
+                zero_range(&mut self.file, self.physical, target)?;
                 self.physical = target;
             }
         }
@@ -2609,14 +2660,23 @@ impl Journal {
     /// file length; the original layout reserves disk blocks without changing the length. Called
     /// with the bytes about to be written.
     fn reserve(&mut self, extra: u64) -> Result<(), RaftError> {
+        if self
+            .file
+            .start_record(self.length, extra)
+            .map_err(storage_error)?
+        {
+            self.physical = self.length;
+            self.reserved = self.length;
+        }
         if self.chain {
             self.physical = self.physical.max(self.length);
             let end = self.length.saturating_add(extra);
             if self.zero_chunk != 0 && end > self.physical {
                 let target = self
                     .physical
-                    .saturating_add(end.saturating_sub(self.physical).max(self.zero_chunk));
-                zero_range(&self.file, self.physical, target)?;
+                    .saturating_add(end.saturating_sub(self.physical).max(self.zero_chunk))
+                    .min(self.file.allocation_limit());
+                zero_range(&mut self.file, self.physical, target)?;
                 self.physical = target;
             }
             return Ok(());
@@ -2634,14 +2694,8 @@ impl Journal {
             if end > self.reserved {
                 let start = self.reserved.max(self.length);
                 let size = end.saturating_sub(start).max(self.reserve_chunk);
-                let _ = rustix::fs::fallocate(
-                    &self.file,
-                    rustix::fs::FallocateFlags::KEEP_SIZE,
-                    start,
-                    size,
-                );
                 // Even a refusal is remembered, so an unsupported filesystem is asked once.
-                self.reserved = start.saturating_add(size);
+                self.reserved = self.file.reserve_blocks(start, size);
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -2684,7 +2738,7 @@ impl Journal {
             &long
         };
         let size = frame.len() as u64;
-        if self.length.saturating_add(size) > WAL_LIMIT {
+        if self.length.saturating_add(size) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
@@ -2755,7 +2809,7 @@ impl Journal {
         if size > LIMIT {
             return Err(storage_error("peer WAL record exceeds size bound"));
         }
-        if self.length.saturating_add(self.frame(size)) > WAL_LIMIT {
+        if self.length.saturating_add(self.frame(size)) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
@@ -2806,7 +2860,7 @@ impl Journal {
         if size > LIMIT {
             return Err(storage_error("peer WAL record exceeds size bound"));
         }
-        if self.length.saturating_add(self.frame(size)) > WAL_LIMIT {
+        if self.length.saturating_add(self.frame(size)) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
@@ -2888,7 +2942,7 @@ impl Journal {
         if size > LIMIT {
             return Err(storage_error("peer WAL record exceeds size bound"));
         }
-        if self.length.saturating_add(self.frame(size)) > WAL_LIMIT {
+        if self.length.saturating_add(self.frame(size)) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
@@ -3056,7 +3110,7 @@ impl Journal {
         if size > LIMIT {
             return Err(storage_error("peer WAL record exceeds size bound"));
         }
-        if self.length.saturating_add(self.frame(size)) > WAL_LIMIT {
+        if self.length.saturating_add(self.frame(size)) > self.file.limit() {
             return Err(storage_error(
                 "peer WAL capacity reached; checkpoint support is required",
             ));
@@ -3453,6 +3507,7 @@ impl DurablePeer {
         let bootstrap = witness_identity::bootstrap_conf(&options.voters, &witness_identity);
         let mut config = tuning.config(options.node_id)?;
         let store = PeerStorage {
+            journal_reader: Default::default(),
             witness_identity,
             cache: log_cache::Cache::new(tuning.max_log_cache_bytes),
             max_disk_replicate_entries: tuning.max_disk_replicate_entries,
@@ -3471,6 +3526,7 @@ impl DurablePeer {
             &store,
             tuning.wal_zero_fill_bytes.unwrap_or(0),
             tuning.open_mode,
+            tuning.wal_segment_bytes,
         )?;
         if tuning.compact_command_records && store.witness_identity.is_none() {
             journal.compact_configuration_digest =
@@ -3651,7 +3707,11 @@ impl DurablePeer {
     pub fn capture_log_reader(&self) -> Result<PeerLogReader, RaftError> {
         self.healthy()?;
         Ok(PeerLogReader {
-            file: File::open(&self.options.wal_path).map_err(storage_error)?,
+            file: self
+                .journal
+                .file
+                .capture(&self.options.wal_path)
+                .map_err(storage_error)?,
             length: self.journal.length,
             first: self.store.first_index().map_err(storage_error)?,
             last: self.store.last_index().map_err(storage_error)?,
@@ -3717,7 +3777,8 @@ impl DurablePeer {
                 .map_or(self.raw.raft.raft_log.applied, |pipeline| pipeline.safe())
         }
     }
-    /// Current persisted WAL file length, excluding checkpoint payload files.
+    /// Current persisted WAL record-stream length, excluding checkpoint payload
+    /// files, manifests, spare capacity, and pinned older generations.
     /// Updated by successful Ready persistence and checkpoint replacement;
     /// admitted proposals alone do not change it. No filesystem query is made.
     /// A failed peer refuses the value because its final write may be partial.
@@ -3857,6 +3918,8 @@ impl DurablePeer {
         Ok(self.journal.flushed_index)
     }
     /// WAL durability requests this peer has issued since it was opened.
+    /// Segment rotation may separately sync a sealed file; those physical syncs
+    /// are not Ready durability requests and are not counted here.
     ///
     /// A write costs one barrier however many records it needs, so this is the number to watch
     /// for per-peer durability cost: it grows by one per Ready that carries entries or changes the term
@@ -4641,6 +4704,7 @@ impl DurablePeer {
                 &promotion_policy,
             )
             .and_then(|()| {
+                *self.store.journal_reader.lock().unwrap() = self.journal.file.reader_source();
                 let mut record = batch(&self.options, None, &[]);
                 record.durable_commands = suffix.iter().any(commands::is_command);
                 record.version = 2;
@@ -5828,7 +5892,7 @@ impl DurablePeer {
     }
 
     async fn sync_ready_wal(&mut self, barrier: Option<ReadyBarrier<'_>>) -> Result<(), RaftError> {
-        match barrier {
+        let result = match barrier {
             Some(ReadyBarrier::Deferred {
                 #[cfg(target_os = "linux")]
                 coordinator,
@@ -5842,7 +5906,7 @@ impl DurablePeer {
                     ReadyBarrierResume::SyncFile => {
                         #[cfg(target_os = "linux")]
                         {
-                            coordinator.sync_staged(Some(&self.journal.file))
+                            coordinator.sync_staged(self.journal.file.single_file())
                         }
                         #[cfg(not(target_os = "linux"))]
                         unreachable!()
@@ -5852,10 +5916,14 @@ impl DurablePeer {
             #[cfg(target_os = "linux")]
             Some(ReadyBarrier::Single(coordinator)) => {
                 self.journal.barriers = self.journal.barriers.saturating_add(1);
-                coordinator.sync_staged(Some(&self.journal.file))
+                coordinator.sync_staged(self.journal.file.single_file())
             }
             None => self.journal.sync_append(),
+        };
+        if result.is_ok() {
+            self.journal.file.mark_synced();
         }
+        result
     }
 
     async fn process_inner(
@@ -6217,12 +6285,19 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn separate_groups_share_a_wal_barrier_and_replay() {
-        check_shared_wal_rounds::<4>();
-        check_shared_wal_rounds::<5>();
+        check_shared_wal_rounds::<4>(false);
+        check_shared_wal_rounds::<5>(false);
     }
 
     #[cfg(target_os = "linux")]
-    fn check_shared_wal_rounds<const GROUPS: usize>() {
+    #[test]
+    fn segmented_groups_share_filesystem_barriers_and_replay() {
+        check_shared_wal_rounds::<1>(true);
+        check_shared_wal_rounds::<4>(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_shared_wal_rounds<const GROUPS: usize>(segmented: bool) {
         use super::*;
         use std::time::Duration;
 
@@ -6237,8 +6312,24 @@ mod tests {
             voters: vec![1],
             wal_path: directory.path().join(format!("{}.wal", index + 1)),
         });
+        let payload = |index: usize, round: u8| {
+            let mut bytes = vec![index as u8 + 1, round];
+            if segmented {
+                bytes.resize(2048, round);
+            }
+            bytes
+        };
         let mut peers = options.clone().map(|option| {
-            let mut peer = DurablePeer::open(option).unwrap();
+            let mut peer = DurablePeer::open_with_tuning(
+                option,
+                PeerTuning {
+                    wal_segment_bytes: segmented.then_some(4096),
+                    wal_zero_fill_bytes: (segmented && GROUPS > 1).then_some(4096),
+                    max_log_cache_bytes: segmented.then_some(4096),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             peer.campaign().unwrap();
             peer.process_ready(|_, _| Ok(())).unwrap();
             peer.set_shared_wal_durability(Arc::clone(&shared)).unwrap();
@@ -6253,7 +6344,7 @@ mod tests {
                         durable_command: durable,
                         ..Default::default()
                     },
-                    vec![index as u8 + 1, round],
+                    payload(index, round),
                 )
                 .unwrap();
             }
@@ -6289,9 +6380,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            let expected: Vec<_> = (0..ROUNDS)
-                .map(|round| vec![index as u8 + 1, round])
-                .collect();
+            let expected: Vec<_> = (0..ROUNDS).map(|round| payload(index, round)).collect();
             assert_eq!(commands, expected);
         }
     }
@@ -6321,6 +6410,7 @@ mod tests {
             wal_path: dir.path().join("peer.wal"),
         };
         let store = PeerStorage {
+            journal_reader: Default::default(),
             cache: Default::default(),
             witness_identity: None,
             max_disk_replicate_entries: None,
@@ -6394,6 +6484,7 @@ mod tests {
         );
         drop(journal);
         let recovered = PeerStorage {
+            journal_reader: Default::default(),
             witness_identity: None,
             cache: Default::default(),
             max_disk_replicate_entries: None,
@@ -6441,6 +6532,7 @@ mod tests {
             wal_path: dir.path().join("peer.wal"),
         };
         let store = PeerStorage {
+            journal_reader: Default::default(),
             cache: Default::default(),
             witness_identity: None,
             max_disk_replicate_entries: None,
@@ -7820,7 +7912,7 @@ mod tests {
             let expected = record.entries.clone();
             let before = std::fs::read(&config.wal_path).unwrap();
             if fail_write {
-                peer.journal.file = File::open(&config.wal_path).unwrap();
+                peer.journal.file = File::open(&config.wal_path).unwrap().into();
             }
             let result = peer
                 .journal
@@ -8237,18 +8329,27 @@ mod tests {
         let Some(path) = std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_WAL") else {
             return;
         };
+        let segmented =
+            std::env::var("MATRIXRAFT_CHECKPOINT_TEST_SEGMENTS").is_ok_and(|value| value == "1");
+        let zero = std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_ZERO").is_some();
+        let tuning = PeerTuning {
+            wal_segment_bytes: segmented.then_some(4096),
+            wal_zero_fill_bytes: zero.then_some(4096),
+            max_log_cache_bytes: segmented.then_some(4096),
+            ..Default::default()
+        };
         if std::env::var_os("MATRIXRAFT_CHECKPOINT_TEST_RECOVER").is_some() {
             let _peer = DurablePeer::open_with_tuning(
                 options(PathBuf::from(path)),
                 PeerTuning {
                     open_mode: PeerOpenMode::RecoverFromCheckpoint,
-                    ..Default::default()
+                    ..tuning
                 },
             )
             .unwrap();
             panic!("checkpoint recovery crash hook did not run");
         }
-        let mut peer = DurablePeer::open(options(PathBuf::from(path))).unwrap();
+        let mut peer = DurablePeer::open_with_tuning(options(PathBuf::from(path)), tuning).unwrap();
         peer.process_ready(|_, _| Ok(())).unwrap();
         let size: usize = std::env::var("MATRIXRAFT_CHECKPOINT_TEST_SIZE")
             .unwrap_or_default()
@@ -8271,7 +8372,9 @@ mod tests {
     fn checkpoint_recovery_process_crashes_preserve_replay_floors() {
         use std::cell::RefCell;
         let _fixture = PROCESS_FIXTURE.write().unwrap();
-        for format in 0..3 {
+        for format in 0..6 {
+            let segmented = format >= 3;
+            let format = format % 3;
             let mut phases = vec!["before_sync", "before_publish", "after_publish"];
             if format == 1 {
                 phases.push("during_write");
@@ -8286,6 +8389,8 @@ mod tests {
                     config.clone(),
                     PeerTuning {
                         open_mode: PeerOpenMode::CreateNew { applied_index: 0 },
+                        wal_segment_bytes: segmented.then_some(4096),
+                        max_log_cache_bytes: segmented.then_some(4096),
                         ..Default::default()
                     },
                 )
@@ -8328,6 +8433,10 @@ mod tests {
                     .env("MATRIXRAFT_CHECKPOINT_TEST_PHASE", phase)
                     .env("MATRIXRAFT_CHECKPOINT_TEST_WAL", &wal)
                     .env("MATRIXRAFT_CHECKPOINT_TEST_RECOVER", "1")
+                    .env(
+                        "MATRIXRAFT_CHECKPOINT_TEST_SEGMENTS",
+                        if segmented { "1" } else { "0" },
+                    )
                     .output()
                     .unwrap();
                 assert!(child.status.success(), "{format} {phase}: {child:?}");
@@ -8746,7 +8855,7 @@ mod tests {
                 panic!("a follower exposed a vote through the early sink");
             })));
             if fail_wal {
-                peer.journal.file = File::open(&config.wal_path).unwrap();
+                peer.journal.file = File::open(&config.wal_path).unwrap().into();
             }
             let request = Message {
                 msg_type: MessageType::MsgRequestVote.into(),
@@ -9502,7 +9611,7 @@ mod tests {
         peer.campaign().unwrap();
         peer.process_ready(|_, _| Ok(())).unwrap();
         let readonly = File::open(&path).unwrap();
-        peer.journal.file = readonly;
+        peer.journal.file = readonly.into();
         peer.propose(b"not durable".to_vec()).unwrap();
         let mut applied = 0;
         assert!(peer

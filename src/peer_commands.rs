@@ -284,7 +284,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut peer, prior, receipt) = blocked_command(dir.path().join("peer.wal"));
         peer.complete_application_task(prior.finish()).unwrap();
-        let original = std::mem::replace(&mut peer.journal.file, File::open("/dev/null").unwrap());
+        let original = std::mem::replace(
+            &mut peer.journal.file,
+            File::open("/dev/null").unwrap().into(),
+        );
         assert!(peer
             .process_ready_async_apply(|_, _, _| Ok(RestoreDecision::Restored))
             .is_err());
