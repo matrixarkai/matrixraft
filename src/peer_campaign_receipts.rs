@@ -431,8 +431,10 @@ mod tests {
             )
             .unwrap();
             let receipt = peer.campaign_tracked(None).unwrap();
-            let original =
-                std::mem::replace(&mut peer.journal.file, File::open("/dev/null").unwrap());
+            let original = std::mem::replace(
+                &mut peer.journal.file,
+                File::open("/dev/null").unwrap().into(),
+            );
             let mut applied = false;
             assert!(peer
                 .process_ready(|_, _| {

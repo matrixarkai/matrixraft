@@ -42,13 +42,23 @@ fn send(stream: &mut TcpStream, value: &impl Serialize) {
 }
 
 fn receive<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> T {
+    try_receive(stream).unwrap()
+}
+
+fn try_receive<T: serde::de::DeserializeOwned>(stream: &mut TcpStream) -> std::io::Result<T> {
     let mut header = [0; 4];
-    stream.read_exact(&mut header).unwrap();
+    stream.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
-    assert!(length <= 8 * 1024 * 1024);
+    if length > 8 * 1024 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "test TCP frame exceeds bound",
+        ));
+    }
     let mut bytes = vec![0; length];
-    stream.read_exact(&mut bytes).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    stream.read_exact(&mut bytes)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
 #[test]
@@ -63,6 +73,8 @@ fn host_process_child() {
         .parse()
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let segmented =
+        std::env::var("MATRIXRAFT_HOST_PROCESS_SEGMENTS").is_ok_and(|value| value == "1");
     let node = DurablePeer::open_with_tuning(
         PeerOptions {
             group_id: 71,
@@ -73,6 +85,8 @@ fn host_process_child() {
         PeerTuning {
             heartbeat_tick: 1,
             election_tick: 10,
+            wal_segment_bytes: segmented.then_some(4096),
+            max_log_cache_bytes: segmented.then_some(4096),
             ..Default::default()
         },
     )
@@ -136,7 +150,9 @@ fn host_process_child() {
         stream.set_nodelay(true).unwrap();
         stream.set_read_timeout(Some(WAIT)).unwrap();
         stream.set_write_timeout(Some(WAIT)).unwrap();
-        let request: Request = receive(&mut stream);
+        let Ok(request) = try_receive::<Request>(&mut stream) else {
+            continue;
+        };
         let reply = match request {
             Request::Packet(bytes) => {
                 let _ = handle
@@ -175,6 +191,10 @@ struct Process {
 
 impl Process {
     fn start(root: &Path, id: u64) -> Self {
+        Self::start_with_segments(root, id, false)
+    }
+
+    fn start_with_segments(root: &Path, id: u64, segmented: bool) -> Self {
         let address = root.join(format!("{id}.addr"));
         if address.exists() {
             std::fs::remove_file(&address).unwrap();
@@ -183,6 +203,10 @@ impl Process {
             .args(["--exact", "host_process_child", "--ignored", "--nocapture"])
             .env("MATRIXRAFT_HOST_PROCESS_DIR", root)
             .env("MATRIXRAFT_HOST_PROCESS_ID", id.to_string())
+            .env(
+                "MATRIXRAFT_HOST_PROCESS_SEGMENTS",
+                if segmented { "1" } else { "0" },
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
@@ -234,8 +258,25 @@ fn eventually(mut check: impl FnMut() -> bool) {
 
 #[test]
 fn background_hosts_elect_fail_over_and_recover_across_tcp_processes() {
+    background_hosts_recover(false);
+}
+
+#[test]
+fn segmented_background_hosts_rotate_fail_over_and_recover_across_tcp_processes() {
+    background_hosts_recover(true);
+}
+
+fn background_hosts_recover(segmented: bool) {
     let root = tempfile::tempdir().unwrap();
-    let mut peers: Vec<_> = (1..=3).map(|id| Process::start(root.path(), id)).collect();
+    let mut peers: Vec<_> = (1..=3)
+        .map(|id| {
+            if segmented {
+                Process::start_with_segments(root.path(), id, true)
+            } else {
+                Process::start(root.path(), id)
+            }
+        })
+        .collect();
     let mut leader = None;
     eventually(|| {
         let elected: Vec<_> = peers
@@ -246,16 +287,34 @@ fn background_hosts_elect_fail_over_and_recover_across_tcp_processes() {
         leader = (elected.len() == 1).then(|| elected[0]);
         leader.is_some()
     });
-    let leader = leader.unwrap();
-    assert!(
-        peers[leader]
-            .request(Request::Propose(b"before-exit".to_vec()))
-            .admitted
-    );
+    let mut leader = leader.unwrap();
+    let before = if segmented {
+        (0..16).map(|number| vec![number; 2048]).collect::<Vec<_>>()
+    } else {
+        vec![b"before-exit".to_vec()]
+    };
+    for (index, payload) in before.iter().enumerate() {
+        eventually(|| {
+            if let Some(current) = peers
+                .iter()
+                .position(|peer| peer.request(Request::State).leader)
+            {
+                leader = current;
+            }
+            peers[leader]
+                .request(Request::Propose(payload.clone()))
+                .admitted
+        });
+        eventually(|| {
+            peers
+                .iter()
+                .all(|peer| peer.request(Request::State).applied == before[..=index])
+        });
+    }
     eventually(|| {
         peers
             .iter()
-            .all(|peer| peer.request(Request::State).applied == [b"before-exit".to_vec()])
+            .all(|peer| peer.request(Request::State).applied == before)
     });
     let stopped = peers.remove(leader);
     let stopped_id = stopped.id;
@@ -272,16 +331,48 @@ fn background_hosts_elect_fail_over_and_recover_across_tcp_processes() {
             .request(Request::Propose(b"after-exit".to_vec()))
             .admitted
     );
-    let expected = vec![b"before-exit".to_vec(), b"after-exit".to_vec()];
+    let mut expected = before;
+    expected.push(b"after-exit".to_vec());
     eventually(|| {
         peers
             .iter()
             .all(|peer| peer.request(Request::State).applied == expected)
     });
-    peers.push(Process::start(root.path(), stopped_id));
+    peers.push(Process::start_with_segments(
+        root.path(),
+        stopped_id,
+        segmented,
+    ));
     eventually(|| {
         peers
             .iter()
             .all(|peer| peer.request(Request::State).applied == expected)
     });
+    if segmented {
+        for id in 1..=3 {
+            let manifest = std::fs::read(root.path().join(format!("{id}.wal"))).unwrap();
+            assert_eq!(&manifest[..8], b"MRSEG001");
+            let generations =
+                std::fs::read_dir(root.path().join(format!("{id}.wal.segments"))).unwrap();
+            let files = generations
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .flat_map(|entry| {
+                    std::fs::read_dir(entry.path())
+                        .unwrap()
+                        .filter_map(Result::ok)
+                })
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|extension| extension == "wal")
+                })
+                .count();
+            assert!(
+                files >= 5,
+                "every TCP peer must actually rotate its journal"
+            );
+        }
+    }
 }

@@ -87,6 +87,10 @@ impl SharedWalDurability {
         self.sync_with(|participants| self.flush((participants == 1).then_some(wal)))
     }
 
+    pub(super) fn sync_filesystem(&self) -> Result<(), RaftError> {
+        self.sync_with(|_| self.flush(None))
+    }
+
     pub(super) fn sync_staged(&self, single_wal: Option<&File>) -> Result<(), RaftError> {
         let batch = self.batch.lock().map_err(storage_error)?;
         let mut batch = self

@@ -21,7 +21,7 @@ fn captured_prefix_large_journal_keeps_serving_exact_small_reads() {
         .sum();
     let (root, mut long) = fixture(&records, 4096);
     let mut short = PeerLogReader {
-        file: File::open(root.path().join("log")).unwrap(),
+        file: File::open(root.path().join("log")).unwrap().into(),
         length: prefix,
         first: 1,
         last: 2048,
@@ -62,7 +62,7 @@ fn captured_prefix_before_an_overwrite_keeps_its_original_entries() {
         .sum();
     let (root, mut long) = fixture(&records, 12);
     let mut short = PeerLogReader {
-        file: File::open(root.path().join("log")).unwrap(),
+        file: File::open(root.path().join("log")).unwrap().into(),
         length: prefix,
         first: 1,
         last: 8,

@@ -1253,6 +1253,43 @@ commitment, voting, replication retries, or read confirmation. A replica returni
 after its retained history was trimmed still needs the host's real application
 checkpoint when `snapshot_wanted()` is raised.
 
+## Segmented Journals
+
+`PeerTuning::wal_segment_bytes` selects record-aligned segmented journals for new
+storage or the next checkpoint replacement. Targets range from 4 KiB through
+512 MiB. A record larger than the target stays whole in one segment. Existing
+single-file journals retain their layout until replacement; existing segmented
+journals remain segmented when the setting is omitted on reopen.
+
+The WAL path becomes a checksummed manifest. Data lives in an owned sibling
+directory with a `.segments` suffix. Keep that directory, the manifest, runtime
+lock, and checkpoint payload directory together when moving storage. Upgrade
+every recovery reader before enabling this format; older readers refuse it.
+The record encodings, peer identity checks, and compact watermark offsets are
+unchanged. Logical record bytes can exceed the single-file 512 MiB bound, up to
+32 TiB and 65,536 segments. Segment targets are not disk quotas.
+
+Rotation truncates only unused spare capacity and synchronizes the sealed prefix
+before creating a later segment. Recovery rejects missing or shortened sealed
+segments; only a torn final append is eligible for the existing tail repair.
+Zero filling and block reservations stay within the active segment's allocation
+window. Shared filesystem durability flushes segment data and directory changes,
+not just the small manifest. A rotation may add a seal sync to the normal Ready
+durability request.
+
+Checkpoint publication atomically replaces the manifest after synchronizing a
+new generation. Captured log readers pin the previous generation with shared
+leases and keep their own read positions and length bounds. Its files are
+reclaimed only after publication is durable and those readers are gone. Reopen
+also reclaims validated unreferenced generations whose leases can be acquired
+exclusively. Unexpected paths are not recursively removed.
+
+This layout supports rotation and generation reclamation. Checkpoints and
+flushed-log recycling still rewrite the retained suffix; they do not yet reuse
+sealed segments without copying. Captured readers can therefore delay physical
+space reclamation even when `persisted_wal_bytes()` has fallen. That method counts
+logical records, not manifests, spare capacity, or pinned old generations.
+
 ## Automatic Flushed-Log Recycling
 
 `PeerTuning::wal_recycle_after_bytes` opts into automatic recycling after a logical

@@ -172,6 +172,7 @@ impl Journal {
             payload.as_deref(),
             &policy,
         )?;
+        *store.journal_reader.lock().unwrap() = self.file.reader_source();
         store.refresh_cache(options, self.length, true)
     }
 }
