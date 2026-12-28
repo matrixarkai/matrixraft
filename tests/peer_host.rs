@@ -450,6 +450,87 @@ fn zero_host_budgets_are_rejected() {
 }
 
 #[test]
+fn shared_host_recycles_reported_durable_application_without_manual_trimming() {
+    let root = tempfile::tempdir().unwrap();
+    let config = PeerOptions {
+        group_id: 71,
+        node_id: 1,
+        voters: vec![1],
+        wal_path: root.path().join("recycle.wal"),
+    };
+    let settings = PeerTuning {
+        wal_recycle_after_bytes: Some(4096),
+        max_log_cache_bytes: Some(1),
+        ..Default::default()
+    };
+    let durable = DurablePeer::open_with_tuning(config.clone(), settings).unwrap();
+    let history = History::default();
+    let mut host = PeerHost::start(DriverOptions {
+        worker_num: 1,
+        tick_interval_ms: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = host.register(durable, ready(&history), discard()).unwrap();
+    handle
+        .submit(1, DurablePeer::campaign)
+        .unwrap()
+        .wait_timeout(WAIT)
+        .unwrap();
+    eventually(|| {
+        handle
+            .submit(1, |peer| Ok(peer.is_leader()))
+            .unwrap()
+            .wait_timeout(WAIT)
+            .unwrap()
+    });
+    let payloads: Vec<_> = (0..32).map(|n| vec![n; 256]).collect();
+    let submitted = payloads.clone();
+    let last = handle
+        .submit(8192, move |peer| {
+            Ok(peer.propose_batch(submitted)?.last().unwrap().index)
+        })
+        .unwrap()
+        .wait_timeout(WAIT)
+        .unwrap();
+    eventually(|| history.lock().unwrap().len() == 32);
+    let before = handle
+        .submit(1, |peer| peer.persisted_wal_bytes())
+        .unwrap()
+        .wait_timeout(WAIT)
+        .unwrap();
+    handle
+        .submit(1, move |peer| peer.set_flushed_index(last))
+        .unwrap()
+        .wait_timeout(WAIT)
+        .unwrap();
+    eventually(|| {
+        handle
+            .submit(1, move |peer| {
+                Ok(peer.capture_log_reader()?.entries(1, 2, None).is_err()
+                    && peer.persisted_wal_bytes()? < before / 2)
+            })
+            .unwrap()
+            .wait_timeout(WAIT)
+            .unwrap()
+    });
+    assert_eq!(*history.lock().unwrap(), payloads);
+    host.stop().unwrap();
+    drop(handle);
+    let mut reopened = DurablePeer::open(config).unwrap();
+    assert_eq!(reopened.flushed_index().unwrap(), last);
+    reopened
+        .process_ready_with_snapshot(
+            |_, data| {
+                assert!(data.is_empty());
+                Ok(())
+            },
+            |_, _| panic!("flushed application must not restore a marker"),
+        )
+        .unwrap();
+}
+
+#[test]
 fn bounded_application_batches_continue_without_waiting_for_another_tick() {
     let root = tempfile::tempdir().unwrap();
     let mut host = PeerHost::start(DriverOptions {

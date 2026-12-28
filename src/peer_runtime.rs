@@ -66,6 +66,8 @@ mod read_lease_fence;
 mod replica_retention;
 #[path = "peer_startup_hold.rs"]
 mod startup_hold;
+#[path = "peer_wal_recycle.rs"]
+mod wal_recycle;
 pub use append_reorder::AppendReorderTuning;
 pub use read_deadlines::{PeerReadStatus, PeerReadTicket};
 #[path = "peer_proposal_receipts.rs"]
@@ -178,6 +180,12 @@ pub struct PeerTuning {
     /// Optional applied encoded-entry byte threshold for due capture requests.
     /// None keeps captures entirely manual. This is not a journal size cap.
     pub checkpoint_after_bytes: Option<u64>,
+    /// Optional logical WAL growth threshold for automatic flushed-log recycling,
+    /// 1 byte through 512 MiB. Ready processing and ticks attempt recycling only
+    /// at settled application/read boundaries, up to the durable flushed index
+    /// and protected replicas' acknowledged positions. None keeps recycling manual.
+    /// This is a hint, not a size cap: blocked retention may keep growing the WAL.
+    pub wal_recycle_after_bytes: Option<u64>,
     /// Optional WAL preallocation chunk, 4 KiB through 512 MiB. When set, the journal reserves
     /// disk blocks ahead of its end in chunks of at least this size, so appends write into space
     /// that is already allocated. The file length stays the logical length of the log, so
@@ -250,6 +258,7 @@ impl Default for PeerTuning {
             max_checkpoint_sends: None,
             checkpoint_inactivity_tick: None,
             checkpoint_after_bytes: None,
+            wal_recycle_after_bytes: None,
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
             compact_commit_watermarks: false,
@@ -293,6 +302,9 @@ impl PeerTuning {
                 .is_some_and(|limit| !(1..=64).contains(&limit))
             || self
                 .checkpoint_after_bytes
+                .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
+            || self
+                .wal_recycle_after_bytes
                 .is_some_and(|bytes| bytes == 0 || bytes > WAL_LIMIT)
             || self
                 .transfer_timeout_tick
@@ -1773,6 +1785,7 @@ fn zero_range(file: &File, from: u64, to: u64) -> Result<(), RaftError> {
     }
 }
 struct Journal {
+    recycle_base: u64,
     compact_configuration_digest: Option<u64>,
     ready_record_buffer: Vec<u8>,
     ready_batch: WalBatch,
@@ -2123,6 +2136,7 @@ impl Journal {
         .and_then(|f| f.sync_all())
         .map_err(storage_error)?;
         let mut journal = Self {
+            recycle_base: 0,
             compact_configuration_digest: None,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
@@ -2191,6 +2205,7 @@ impl Journal {
         fs2::FileExt::try_lock_exclusive(&file).map_err(storage_error)?;
         file.set_len(0).map_err(storage_error)?;
         let mut replacement = Journal {
+            recycle_base: 0,
             compact_configuration_digest: self.compact_configuration_digest,
             ready_record_buffer: Vec::new(),
             ready_batch: WalBatch::default(),
@@ -2315,6 +2330,7 @@ impl Journal {
         // The replacement inode is synced and locked before it becomes the WAL.
         // The stable runtime lock excludes openers across the inode replacement.
         std::fs::rename(&temporary, &options.wal_path).map_err(storage_error)?;
+        replacement.recycle_base = replacement.length;
         // The replacement was synced above, which is one more barrier, and the count is of the
         // peer's lifetime, so it carries over instead of restarting with the new file.
         let barriers = self.barriers.saturating_add(1);
@@ -3153,6 +3169,7 @@ pub type EarlyPacketSink = Box<dyn FnMut(Vec<PeerPacket>) -> Result<(), RaftErro
 
 /// One actual Raft peer. Remote votes and append acknowledgments enter only via `step`.
 pub struct DurablePeer {
+    wal_recycle_after_bytes: Option<u64>,
     compact_commit_watermarks: bool,
     short_commit_watermarks: bool,
     early_sink: Option<EarlyPacketSink>,
@@ -3519,6 +3536,7 @@ impl DurablePeer {
             .as_ref()
             .map_or_else(BTreeSet::new, |roles| roles.witnesses.clone());
         let mut peer = Self {
+            wal_recycle_after_bytes: tuning.wal_recycle_after_bytes,
             compact_commit_watermarks: tuning.compact_commit_watermarks,
             short_commit_watermarks: tuning.short_commit_watermarks,
             pending_apply: config.applied,
@@ -3708,6 +3726,9 @@ impl DurablePeer {
     /// marker and lets the follower catch up. Until it does the follower waits. A reopen does not
     /// call the restore callback for the marker, because the application already holds that state.
     pub fn trim_log_to(&mut self, index: u64) -> Result<(), RaftError> {
+        self.trim_log_to_inner(index, false)
+    }
+    fn trim_log_to_inner(&mut self, index: u64, defer_if_busy: bool) -> Result<(), RaftError> {
         self.healthy()?;
         self.membership_recovered()?;
         if index > self.journal.flushed_index {
@@ -3728,12 +3749,13 @@ impl DurablePeer {
                 membership_roles::encode(&policy.promotions, policy.roles.as_deref()),
             ))
         };
-        self.checkpoint_payload_at(
+        self.checkpoint_payload_at_inner(
             DEFERRED_SNAPSHOT.to_vec(),
             None,
             index,
             configuration,
             self.checkpoint_policy.total(),
+            defer_if_busy,
         )
     }
     /// Whether a follower needs a newer application image, including after a log trim or a
@@ -3875,6 +3897,7 @@ impl DurablePeer {
         }
         self.membership_recovered()?;
         self.tick_witness_commit();
+        self.recycle_flushed_if_due()?;
         self.tick_replica_contacts();
         self.expire_read_deadlines()?;
         let startup_held = self.raw.raft.state == StateRole::Follower
@@ -4494,6 +4517,17 @@ impl DurablePeer {
         configuration: Option<(ConfState, Vec<u8>)>,
         applied_bytes: u128,
     ) -> Result<(), RaftError> {
+        self.checkpoint_payload_at_inner(data, payload, index, configuration, applied_bytes, false)
+    }
+    fn checkpoint_payload_at_inner(
+        &mut self,
+        data: Vec<u8>,
+        payload: Option<Arc<checkpoint_file::Blob>>,
+        index: u64,
+        configuration: Option<(ConfState, Vec<u8>)>,
+        applied_bytes: u128,
+        defer_if_busy: bool,
+    ) -> Result<(), RaftError> {
         self.healthy()?;
         if data.len() > MAX_CHECKPOINT_BYTES
             || !self.application_settled()
@@ -4502,6 +4536,11 @@ impl DurablePeer {
             || self.pending_restore.is_some()
             || self.applied_index() == 0
         {
+            // A deadline can become Ready after an automatic eligibility check.
+            // No publication has started: keep the growth budget due and retry.
+            if defer_if_busy && data.len() <= MAX_CHECKPOINT_BYTES {
+                return Ok(());
+            }
             return Err(invalid(
                 "checkpoint requires a settled applied state within the snapshot bound",
             ));
@@ -5516,6 +5555,7 @@ impl DurablePeer {
             } else {
                 output.clear();
             }
+            self.recycle_flushed_if_due()?;
             Ok(output)
         }
         .await;

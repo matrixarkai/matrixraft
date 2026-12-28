@@ -1253,6 +1253,33 @@ commitment, voting, replication retries, or read confirmation. A replica returni
 after its retained history was trimmed still needs the host's real application
 checkpoint when `snapshot_wanted()` is raised.
 
+## Automatic Flushed-Log Recycling
+
+`PeerTuning::wal_recycle_after_bytes` opts into automatic recycling after a logical
+WAL growth threshold (1 byte through 512 MiB). The default `None` leaves trimming
+manual. Ready processing and host ticks attempt a trim at settled boundaries;
+pending application work, recovery, quorum reads, and shutdown defer it. Hosts
+must still report genuinely durable application state with `set_flushed_index`.
+The trim cannot pass that floor or `replication_retention_index()`. Silent
+replicas continue to protect their history unless their configured inactivity
+window expires. Without a safe forward boundary, recycling waits.
+
+Each successful checkpoint replacement resets the growth budget to its new logical
+length, including retained entries. A large retained suffix therefore does not
+cause rewrites every idle poll. Reopening counts the existing logical WAL toward
+the threshold; changing or disabling this tuning on reopen changes no wire format.
+Zero-filled spare capacity is not charged. A marker trim does not satisfy the
+separate byte policy for capturing real application images.
+
+This is not a disk quota or a new segmented storage format. Recycling still
+rewrites the retained suffix through atomic checkpoint replacement, with its
+normal durability barrier and directory sync. It can block the worker performing
+Ready or tick work. The existing 512 MiB logical journal limit remains; hosts must
+drive progress, release completed reads, and supply durable floors early enough.
+A returning replica below the trimmed boundary still needs a real application
+checkpoint when `snapshot_wanted()` is raised. Replacement I/O failure fences the
+peer and returns an error rather than returning that Ready's outbound packets.
+
 ## Reserving disk ahead of the log (opt-in, Linux)
 
 `PeerTuning::wal_preallocate_bytes` (4 KiB through 512 MiB, default `None`) makes the
