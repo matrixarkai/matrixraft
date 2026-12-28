@@ -168,6 +168,9 @@ pub struct PeerTuning {
     /// Optional simultaneous outgoing checkpoint limit. Some frames every
     /// snapshot; None retains one bulk sender and the direct small-image path.
     pub max_checkpoint_sends: Option<usize>,
+    /// Optional inactivity window for checkpoint transfers and final installation
+    /// responses, in host ticks. None retains the existing phase-specific windows.
+    pub checkpoint_inactivity_tick: Option<usize>,
     /// Optional applied encoded-entry byte threshold for due capture requests.
     /// None keeps captures entirely manual. This is not a journal size cap.
     pub checkpoint_after_bytes: Option<u64>,
@@ -241,6 +244,7 @@ impl Default for PeerTuning {
             max_disk_replicate_entries: None,
             max_pending_reads: 1,
             max_checkpoint_sends: None,
+            checkpoint_inactivity_tick: None,
             checkpoint_after_bytes: None,
             wal_preallocate_bytes: None,
             wal_zero_fill_bytes: None,
@@ -270,6 +274,9 @@ impl PeerTuning {
         if self.election_tick > usize::MAX / 2
             || self
                 .replica_inactivity_tick
+                .is_some_and(|ticks| ticks == 0 || ticks > usize::MAX / 2)
+            || self
+                .checkpoint_inactivity_tick
                 .is_some_and(|ticks| ticks == 0 || ticks > usize::MAX / 2)
             || self
                 .max_pending_proposal_receipts
@@ -3168,7 +3175,8 @@ pub struct DurablePeer {
     deferred_reads: VecDeque<u64>,
     pending_restore: Option<Arc<Snapshot>>,
     restore_floor: u64,
-    snapshot_flights: BTreeMap<u64, (u64, u64, u8)>,
+    snapshot_flights: BTreeMap<u64, (u64, u64, usize)>,
+    checkpoint_inactivity_tick: Option<usize>,
     stream: snapshot_stream::Stream,
     incoming_payload: Option<(LogId, Arc<checkpoint_file::Blob>)>,
     checkpoint_policy: checkpoint_policy::Policy,
@@ -3496,6 +3504,7 @@ impl DurablePeer {
         stream.permitted = store.permitted.clone();
         stream.witness_identity = store.witness_identity.clone();
         stream.send_capacity = tuning.max_checkpoint_sends.unwrap_or(1);
+        stream.inactivity_tick = tuning.checkpoint_inactivity_tick.unwrap_or(100);
         stream.frame_all_sends = tuning.max_checkpoint_sends.is_some();
         stream.packet_reserve = store
             .witness_identity
@@ -3546,6 +3555,7 @@ impl DurablePeer {
             pending_restore,
             restore_floor: 0,
             snapshot_flights: BTreeMap::new(),
+            checkpoint_inactivity_tick: tuning.checkpoint_inactivity_tick,
             stream,
             incoming_payload: None,
             checkpoint_policy: checkpoint_policy::Policy::new(tuning.checkpoint_after_bytes),
@@ -3893,9 +3903,17 @@ impl DurablePeer {
             self.snapshot_flights.clear();
         }
         let term = self.term();
-        self.stream
+        let mut expired = self
+            .stream
             .tick(term, self.raw.raft.state == StateRole::Leader);
-        let mut expired = Vec::new();
+        if self.checkpoint_inactivity_tick.is_some() {
+            for id in &expired {
+                self.snapshot_flights.remove(id);
+            }
+        } else {
+            expired.clear();
+        }
+        let completion_timeout = self.checkpoint_inactivity_tick.unwrap_or(10);
         self.snapshot_flights.retain(|id, (sent_term, _, ticks)| {
             if *sent_term != term {
                 return false;
@@ -3905,7 +3923,7 @@ impl DurablePeer {
                 return true;
             }
             *ticks += 1;
-            if *ticks >= 10 {
+            if *ticks >= completion_timeout {
                 expired.push(*id);
                 false
             } else {
@@ -10281,6 +10299,108 @@ mod tests {
             assert_eq!(peer.stream.send_capacity, limit);
             assert!(peer.stream.frame_all_sends);
         }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_validates_before_storage_and_can_change_on_reopen() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let opts = options(root.path().join("peer.wal"));
+        for ticks in [0, usize::MAX / 2 + 1, usize::MAX] {
+            assert!(DurablePeer::open_with_tuning(
+                opts.clone(),
+                PeerTuning {
+                    checkpoint_inactivity_tick: Some(ticks),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+            assert!(!opts.wal_path.exists());
+            assert!(!opts.wal_path.with_extension("runtime.lock").exists());
+        }
+        for ticks in [None, Some(1), Some(300), Some(usize::MAX / 2)] {
+            let peer = DurablePeer::open_with_tuning(
+                opts.clone(),
+                PeerTuning {
+                    checkpoint_inactivity_tick: ticks,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(peer.checkpoint_inactivity_tick, ticks);
+            assert_eq!(peer.stream.inactivity_tick, ticks.unwrap_or(100));
+        }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_bounds_final_response_waits_without_changing_defaults() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        for window in [None, Some(3), Some(300)] {
+            let mut peer = DurablePeer::open_with_tuning(
+                options(root.path().join(format!("peer-{window:?}.wal"))),
+                PeerTuning {
+                    checkpoint_inactivity_tick: window,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            peer.campaign().unwrap();
+            peer.process_ready(|_, _| Ok(())).unwrap();
+            peer.snapshot_flights.insert(2, (peer.term(), 1, 0));
+            for _ in 1..window.unwrap_or(10) {
+                peer.tick().unwrap();
+                assert!(peer.snapshot_flights.contains_key(&2));
+            }
+            peer.tick().unwrap();
+            assert!(peer.snapshot_flights.is_empty());
+        }
+    }
+
+    #[test]
+    fn checkpoint_inactivity_releases_failed_streams_without_a_second_wait() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut peer = DurablePeer::open_with_tuning(
+            options(root.path().join("peer.wal")),
+            PeerTuning {
+                checkpoint_inactivity_tick: Some(3),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        peer.campaign().unwrap();
+        peer.process_ready(|_, _| Ok(())).unwrap();
+        let term = peer.term();
+        peer.snapshot_flights.insert(2, (term, 1, 0));
+        peer.stream
+            .start(Message {
+                from: 1,
+                to: 2,
+                term,
+                msg_type: MessageType::MsgSnapshot as i32,
+                snapshot: Some(Snapshot {
+                    data: vec![7; 16],
+                    metadata: Some(SnapshotMetadata {
+                        index: 1,
+                        term,
+                        conf_state: Some(ConfState {
+                            voters: vec![1],
+                            ..Default::default()
+                        }),
+                    }),
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        for _ in 0..2 {
+            peer.tick().unwrap();
+            assert!(peer.stream.sending_to(2));
+            assert!(peer.snapshot_flights.contains_key(&2));
+        }
+        peer.tick().unwrap();
+        assert!(!peer.stream.sending_to(2));
+        assert!(!peer.snapshot_flights.contains_key(&2));
     }
 
     #[test]

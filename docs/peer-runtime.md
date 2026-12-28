@@ -899,10 +899,24 @@ payload is released when its last send finishes or expires. Choose a concurrency
 limit that fits the host's memory and descriptor budget, and prefer file-backed
 checkpoints for large fan-out.
 
-A sender advances from an aligned cumulative prefix acknowledgment and retries after ten local
-ticks. Without local admission deferral or matching receiver acknowledgments, an
-outgoing transfer expires after 100 ticks. Partial receives expire after 100
-ticks without matching data or keepalive traffic. A receiver that
+A sender advances from an aligned cumulative prefix acknowledgment. By default,
+retries occur after ten local ticks, an outgoing transfer expires after 100 ticks
+without local admission deferral or matching receiver acknowledgments, and partial
+receives expire after 100 ticks without matching data or keepalive traffic.
+`PeerTuning::checkpoint_inactivity_tick` optionally sets a positive host-tick
+window for each transfer and the subsequent wait for an installation response.
+The supported maximum is half `usize::MAX`; `None` retains the existing 100-tick
+transfer and 10-tick installation-response windows. This tuning is local and may
+change on reopen without changing the journal or packets.
+
+With a configured window, an expired outgoing transfer immediately releases its
+slot and notifies consensus of failure, allowing a later retry. Probe intervals
+are at most ten ticks and at most half the configured window, rounded down to a
+minimum of one tick. Local send-quota deferral pauses the sender's inactivity
+clock; valid keepalive responses refresh it without acknowledging new bytes.
+No timeout interrupts an owned file-finalization worker or publishes partial
+application state. Expiry requires host ticks, not wall-clock polling alone.
+A receiver that
 restarts requests retransmission from offset zero. If only the outgoing attempt
 expires, a retry can use the receiver's retained prefix after its first duplicate
 fragment, without replaying the rest of that prefix. Routing, term, image identity,
