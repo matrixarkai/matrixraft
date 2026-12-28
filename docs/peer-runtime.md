@@ -1151,7 +1151,7 @@ and never claim a worker snapshot includes writes applied after its captured
 position. The application owns snapshot consistency; the runtime cannot verify
 its contents. This API retains the existing file and packet formats.
 
-Set `PeerTuning::checkpoint_after_bytes` to 1 byte through 512 MiB to opt into
+Set `PeerTuning::checkpoint_after_bytes` to any nonzero `u64` byte count to opt into
 threshold-admitted captures. Call `prepare_checkpoint_if_due` after Ready or on a
 bounded host timer. It returns one capture ticket when enough encoded entry bytes
 have actually applied since the published image and application state is settled.
@@ -1159,6 +1159,10 @@ Election and membership entries count; uncommitted entries, retried application
 suffixes, WAL headers, and image payload bytes do not. The default `None` keeps
 captures manual. Pending reads or restore work defer admission without failing
 the peer. Stopped or failed peers still reject admission.
+
+This application-work budget is independent of journal capacity. A value above
+512 MiB is valid, including `u64::MAX`; it does not raise either journal layout's
+storage limits. Hosts must still capture or trim before reaching those limits.
 
 Due requests are coalesced across queued tickets, worker ownership, and prepared
 results. Dropping abandoned or failed work allows retry. Publishing releases a
@@ -1317,7 +1321,7 @@ logical records, not manifests, spare capacity, or pinned old generations.
 ## Automatic Flushed-Log Recycling
 
 `PeerTuning::wal_recycle_after_bytes` opts into automatic recycling after a logical
-WAL growth threshold (1 byte through 512 MiB). The default `None` leaves trimming
+WAL growth threshold (1 byte through `u64::MAX`). The default `None` leaves trimming
 manual. Ready processing and host ticks attempt a trim at settled boundaries;
 pending application work, recovery, quorum reads, and shutdown defer it. Hosts
 must still report genuinely durable application state with `set_flushed_index`.
@@ -1338,6 +1342,8 @@ normal durability barrier and directory sync. It can block the worker performing
 Ready or tick work. Single-file journals retain their 512 MiB logical limit;
 segmented journals have the bounds described above. Hosts must drive progress,
 release completed reads, and supply durable floors early enough.
+A threshold above a layout's capacity cannot trigger before that capacity is
+reached; setting a larger budget never enlarges the underlying journal.
 A returning replica below the trimmed boundary still needs a real application
 checkpoint when `snapshot_wanted()` is raised. Replacement I/O failure fences the
 peer and returns an error rather than returning that Ready's outbound packets.

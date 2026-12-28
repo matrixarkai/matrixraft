@@ -164,6 +164,35 @@ mod tests {
     }
 
     #[test]
+    fn wide_capture_budgets_compare_exactly_across_lifetime_totals() {
+        for limit in [WAL_LIMIT + 1, u64::MAX] {
+            let mut policy = Policy::new(Some(limit));
+            let bytes = entry().encoded_len() as u128;
+            policy.total = u128::from(limit) - 1;
+            assert!(!policy.due());
+            policy.total = u128::from(limit) - bytes;
+            policy.charge(&[entry()]);
+            assert_eq!(policy.total(), u128::from(limit));
+            assert!(policy.due());
+            let captured = policy.total();
+            policy.published(1, captured);
+            assert!(!policy.due());
+            policy.total = captured + u128::from(limit) - 1;
+            assert!(!policy.due());
+            policy.total = captured + u128::from(limit) - bytes;
+            policy.charge(&[entry()]);
+            assert_eq!(policy.total() - captured, u128::from(limit));
+            assert!(policy.due());
+            if limit == u64::MAX {
+                assert!(policy.total() > u128::from(u64::MAX));
+            }
+            policy.restored();
+            assert_eq!(policy.total(), 0);
+            assert!(!policy.due());
+        }
+    }
+
+    #[test]
     fn publishing_an_older_capture_preserves_later_work_and_newer_requests() {
         let entry = entry();
         let mut policy = Policy::new(Some(entry.encoded_len() as u64));
