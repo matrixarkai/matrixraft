@@ -85,8 +85,9 @@ pub(super) fn decode(
         return Err(invalid("oversized membership role policy"));
     }
     let record = Record::decode(bytes).map_err(invalid)?;
-    let ordered =
-        |values: &[u64]| values.len() <= 64 && values.windows(2).all(|pair| pair[0] < pair[1]);
+    let ordered = |values: &[u64]| {
+        values.len() <= membership::MAX_MEMBERS && values.windows(2).all(|pair| pair[0] < pair[1])
+    };
     if record.version != if record.witness_voting_disabled { 3 } else { 2 }
         || !ordered(&record.promotions)
         || !ordered(&record.witnesses)
@@ -135,7 +136,7 @@ impl History {
         permitted: &[u64],
         identity: &witness_identity::Identity,
     ) -> Result<(), RaftError> {
-        if self.data.len() + self.witnesses.len() > 64
+        if self.data.len() + self.witnesses.len() > membership::MAX_MEMBERS
             || !self.data.is_disjoint(&self.witnesses)
             || self
                 .data

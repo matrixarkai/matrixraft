@@ -10,6 +10,8 @@ use std::{
 
 struct Cluster {
     root: tempfile::TempDir,
+    bootstrap_voters: Vec<u64>,
+    permitted: Vec<u64>,
     peers: BTreeMap<u64, DurablePeer>,
     values: BTreeMap<u64, RefCell<Vec<u64>>>,
     isolated: BTreeSet<u64>,
@@ -772,10 +774,129 @@ fn removing_a_recipient_releases_its_paused_checkpoint_send() {
     );
 }
 
+#[test]
+fn inventory_sized_quorums_promote_nine_voters_and_keep_both_joint_majorities() {
+    let mut c = Cluster::with_inventory((1..=7).collect(), (1..=9).collect());
+    c.write(1, 11);
+    c.open(8);
+    c.change(1, MembershipChange::AddLearnerAuto(8));
+    finish_learner_promotion(&mut c, 1, &(1..=8).collect::<Vec<_>>());
+    c.write(1, 12);
+    c.open(9);
+    c.change(1, MembershipChange::AddLearner(9));
+    for _ in 0..10 {
+        if c.peers[&9].applied_index() == c.peers[&1].applied_index() {
+            break;
+        }
+        c.tick();
+    }
+    assert_eq!(c.peers[&9].applied_index(), c.peers[&1].applied_index());
+    c.change(1, MembershipChange::Promote(9));
+    assert_eq!(c.peers[&1].membership().voters, (1..=9).collect::<Vec<_>>());
+    assert_eq!(
+        c.peers[&1].membership().outgoing_voters,
+        (1..=8).collect::<Vec<_>>()
+    );
+    c.checkpoint(1);
+    c.reopen_all();
+    c.peers.get_mut(&1).unwrap().campaign().unwrap();
+    c.pump();
+    assert!(c.peers[&1].is_leader());
+    assert_eq!(c.peers[&1].membership().outgoing_voters.len(), 8);
+    c.isolated.extend(5..=8);
+    let exit = c
+        .peers
+        .get_mut(&1)
+        .unwrap()
+        .propose_membership(MembershipChange::LeaveJoint)
+        .unwrap();
+    c.pump();
+    for _ in 0..2 {
+        c.tick();
+    }
+    assert!(
+        c.peers[&1].commit_index() < exit.index,
+        "five incoming votes cannot replace five outgoing votes"
+    );
+    assert_eq!(c.peers[&1].membership().outgoing_voters.len(), 8);
+    c.isolated.remove(&5);
+    for _ in 0..6 {
+        c.tick();
+        if c.peers[&1].membership().outgoing_voters.is_empty() {
+            break;
+        }
+    }
+    assert!(c.peers[&1].applied_index() >= exit.index);
+    assert!(c.peers[&1].membership().outgoing_voters.is_empty());
+    c.isolated.clear();
+    for _ in 0..4 {
+        c.tick();
+    }
+    c.write(1, 13);
+    c.reopen_all();
+    for id in 1..=9 {
+        assert_eq!(*c.values[&id].borrow(), vec![11, 12, 13]);
+        assert_eq!(
+            c.peers[&id].membership().voters,
+            (1..=9).collect::<Vec<_>>()
+        );
+        assert!(c.peers[&id].membership().outgoing_voters.is_empty());
+    }
+}
+
+#[test]
+fn inventory_sized_quorums_commit_and_recover_at_the_full_inventory_bound() {
+    let ids: Vec<_> = (1..=64).collect();
+    let mut c = Cluster::with_inventory(ids.clone(), ids.clone());
+    c.write(1, 32);
+    c.checkpoint(1);
+    c.reopen_all();
+    c.peers.get_mut(&1).unwrap().campaign().unwrap();
+    c.pump();
+    assert!(c.peers[&1].is_leader());
+    let before = c.peers[&1].persisted_wal_bytes().unwrap();
+    assert!(c
+        .peers
+        .get_mut(&1)
+        .unwrap()
+        .propose_membership(MembershipChange::AddLearner(65))
+        .is_err());
+    assert_eq!(c.peers[&1].persisted_wal_bytes().unwrap(), before);
+    c.write(1, 33);
+    for id in ids {
+        assert_eq!(*c.values[&id].borrow(), vec![32, 33]);
+        assert_eq!(c.peers[&id].membership().voters.len(), 64);
+    }
+}
+
+#[test]
+fn inventory_sized_quorums_reject_excess_inventory_before_creating_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("peer.wal");
+    assert!(DurablePeer::open_with_membership(
+        PeerOptions {
+            group_id: 71,
+            node_id: 1,
+            voters: (1..=65).collect(),
+            wal_path: path.clone()
+        },
+        (1..=65).collect(),
+    )
+    .is_err());
+    assert!(!path.exists());
+    assert!(!path.with_extension("runtime.lock").exists());
+}
+
 impl Cluster {
     fn new() -> Self {
+        Self::with_inventory(vec![1, 2, 3], vec![1, 2, 3, 4, 5])
+    }
+    fn with_inventory(bootstrap_voters: Vec<u64>, permitted: Vec<u64>) -> Self {
+        let first = bootstrap_voters[0];
         let mut result = Self {
             root: tempfile::tempdir().unwrap(),
+            bootstrap_voters,
+            permitted,
             peers: BTreeMap::new(),
             values: BTreeMap::new(),
             isolated: BTreeSet::new(),
@@ -789,27 +910,27 @@ impl Cluster {
             replica_timeout: None,
             receipt_capacity: None,
         };
-        for id in 1..=3 {
+        for id in result.bootstrap_voters.clone() {
             result.open(id);
         }
         result.pump();
-        result.peers.get_mut(&1).unwrap().campaign().unwrap();
+        result.peers.get_mut(&first).unwrap().campaign().unwrap();
         result.pump();
-        assert!(result.peers[&1].is_leader());
+        assert!(result.peers[&first].is_leader());
         result
     }
     fn options(&self, id: u64) -> PeerOptions {
         PeerOptions {
             group_id: 71,
             node_id: id,
-            voters: vec![1, 2, 3],
+            voters: self.bootstrap_voters.clone(),
             wal_path: self.root.path().join(format!("peer-{id}.wal")),
         }
     }
     fn open(&mut self, id: u64) {
         let peer = DurablePeer::open_with_membership_and_tuning(
             self.options(id),
-            vec![1, 2, 3, 4, 5],
+            self.permitted.clone(),
             PeerTuning {
                 max_uncommitted_size: self.uncommitted_limit,
                 max_size_per_msg: self
