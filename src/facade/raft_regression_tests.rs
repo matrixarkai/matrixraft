@@ -2002,6 +2002,7 @@ mod fatal_error_classification_tests {
             RaftError::NoLeader,
             RaftError::NotLeader(1),
             RaftError::InvalidRequest("payload too large".to_string()),
+            RaftError::Busy("read admission limit reached".to_string()),
             RaftError::Transport("send failed".to_string()),
             RaftError::Storage("write failed".to_string()),
         ];
@@ -2014,6 +2015,7 @@ mod fatal_error_classification_tests {
                     | RaftError::NoLeader
                     | RaftError::NotLeader(_)
                     | RaftError::InvalidRequest(_)
+                    | RaftError::Busy(_)
                     | RaftError::Transport(_) => false,
                 };
                 (error, unrecoverable)

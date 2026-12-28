@@ -958,6 +958,22 @@ struct WalBatch {
 fn invalid(s: impl ToString) -> RaftError {
     RaftError::InvalidRequest(s.to_string())
 }
+fn busy(s: impl ToString) -> RaftError {
+    RaftError::Busy(s.to_string())
+}
+impl DurablePeer {
+    /// A rejected proposal leaves the core's uncommitted accounting unchanged,
+    /// so a drop that would have exceeded the budget is a full budget, which
+    /// frees as entries commit. Any other core refusal stays an invalid request.
+    fn refused_proposal(&self, error: raft_core::Error, added: usize) -> RaftError {
+        let dropped = matches!(error, raft_core::Error::ProposalDropped);
+        let used = self.raw.raft.uncommitted_size() as u64;
+        if dropped && used.saturating_add(added as u64) > self.uncommitted_limit {
+            return busy("uncommitted proposal bytes would exceed the limit");
+        }
+        invalid(error)
+    }
+}
 fn storage_error(s: impl ToString) -> RaftError {
     RaftError::Storage(s.to_string())
 }
@@ -4304,10 +4320,13 @@ impl DurablePeer {
                 .cache
                 .busy(self.store.memory.rl().hard_state().commit)
         {
-            return Err(invalid("durable log cache is waiting for commitment"));
+            return Err(busy("durable log cache is waiting for commitment"));
         }
         if payload.is_empty() || payload.len() > 4 * 1024 * 1024 {
             return Err(invalid("peer proposal must contain 1..4 MiB"));
+        }
+        if self.raw.raft.lead_transferee.is_some() {
+            return Err(busy("leadership transfer is in progress"));
         }
         let before = self.raw.raft.raft_log.last_index();
         let context = options.context();
@@ -4357,7 +4376,7 @@ impl DurablePeer {
         if batch {
             self.raw.raft.set_batch_append(false);
         }
-        result.map_err(invalid)?;
+        result.map_err(|error| self.refused_proposal(error, added_bytes))?;
         let index = self.raw.raft.raft_log.last_index();
         if index == before {
             return Err(invalid("peer proposal was not admitted"));
@@ -4401,7 +4420,7 @@ impl DurablePeer {
                 .cache
                 .busy(self.store.memory.rl().hard_state().commit)
         {
-            return Err(invalid("durable log cache is waiting for commitment"));
+            return Err(busy("durable log cache is waiting for commitment"));
         }
         if payloads.is_empty() || payloads.len() > 1024 {
             return Err(invalid("peer proposal batch must contain 1..1024 entries"));
@@ -4418,10 +4437,14 @@ impl DurablePeer {
                 "peer proposal batch must contain nonempty values totaling at most 4 MiB",
             ));
         }
+        if self.raw.raft.lead_transferee.is_some() {
+            return Err(busy("leadership transfer is in progress"));
+        }
         let before = self.raw.raft.raft_log.last_index();
         let last = before
             .checked_add(payloads.len() as u64)
             .ok_or_else(|| invalid("peer proposal index exceeds limit"))?;
+        let batch_bytes = payloads.iter().map(Vec::len).sum::<usize>();
         let entries = payloads
             .into_iter()
             .map(|data| Entry {
@@ -4438,7 +4461,7 @@ impl DurablePeer {
                 entries,
                 ..Default::default()
             })
-            .map_err(invalid)?;
+            .map_err(|error| self.refused_proposal(error, batch_bytes))?;
         if self.raw.raft.raft_log.last_index() != last {
             return Err(invalid("peer proposal batch was not admitted"));
         }
@@ -4729,7 +4752,7 @@ impl DurablePeer {
             self.deferred_reads.clear();
         }
         if self.pending_reads.len() >= self.read_limit {
-            return Err(invalid("peer read admission limit reached"));
+            return Err(busy("peer read admission limit reached"));
         }
         self.read_sequence = self
             .read_sequence
