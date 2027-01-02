@@ -1412,6 +1412,17 @@ checkpoint has rewritten each affected WAL in the existing format.
 Set `MATRIXRAFT_BENCH_COMPACT_WATERMARKS=1` to enable compact records in the
 five-voter SSH write benchmark and the two-quorum comparison.
 
+## Replica progress and failure cause
+
+On a leader, `replica_progress()` lists every other member with its role, the
+highest position it is known to hold, how many entries it is behind, whether it
+is being probed, replicated to, or sent a checkpoint, and whether it has answered
+recently. It returns an empty list elsewhere.
+
+An error in journal, application, or replication work fences the peer until it is
+reopened. `failure()` returns the first such cause, and later calls include it in
+their error.
+
 ## Durable read leases
 
 Linux hosts with suspend-aware elapsed clocks can opt into read leases by

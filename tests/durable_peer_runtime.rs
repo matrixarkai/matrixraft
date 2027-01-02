@@ -3,7 +3,8 @@
 #![cfg(feature = "peer-runtime")]
 use matrixraft::{
     peer_runtime::{
-        AppendReorderTuning, DurablePeer, PeerOptions, PeerPacket, PeerReadStatus, PeerTuning,
+        AppendReorderTuning, DurablePeer, PeerOptions, PeerPacket, PeerReadStatus,
+        PeerReplicaState, PeerTuning,
     },
     RaftError,
 };
@@ -1008,6 +1009,31 @@ fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
     pump(&mut group, &mut applied, Some(1));
     assert!(!group[&2].is_leader());
     assert_eq!(group[&3].term(), term);
+}
+
+#[test]
+fn a_leader_reports_how_far_behind_each_follower_is() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    for value in 0..5u8 {
+        group.get_mut(&1).unwrap().propose(vec![value; 64]).unwrap();
+        pump(&mut group, &mut applied, Some(3));
+    }
+
+    assert!(group[&2].replica_progress().unwrap().is_empty());
+    assert!(group[&1].failure().is_none());
+    let replicas = group[&1].replica_progress().unwrap();
+    assert_eq!(
+        replicas.iter().map(|r| r.node_id).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert_eq!(replicas[0].lag, 0);
+    assert_eq!(replicas[0].state, PeerReplicaState::Replicating);
+    assert!(replicas[1].lag >= 5, "{replicas:?}");
+    assert!(replicas.iter().all(|r| !r.learner && !r.witness));
 }
 
 #[test]

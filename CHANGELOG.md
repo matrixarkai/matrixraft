@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The state machine runtime hooks report a leader stop and start when the term
+  changes while the node remains leader between two status samples.
+- `FollowerLease` applies the hold assumed across a restart before the first
+  `reset`.
+- The append reorder window's deadline follows the oldest message still held,
+  so delivering earlier messages no longer expires newer ones early.
 - A durable peer asked to take over before it has applied a committed membership
   change holds the request until it has, instead of dropping it.
 - A durable peer leader that applies its own removal asks the most caught-up
@@ -25,6 +31,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `DurablePeer::replica_progress` reports each member's matched position, lag,
+  send state and recent activity on the leader.
+- `DurablePeer::failure` returns the first error that fenced a peer, and the
+  "peer failed" error now names it.
 - Linearizable follower reads via leader-confirmed ReadIndex forwarding
   (`MatrixRaftMultiRaftServer::forwarded_read_index_on_node` and
   `forwarded_read_index_for_group`). A follower read is forwarded to the group

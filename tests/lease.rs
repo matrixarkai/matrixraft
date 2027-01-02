@@ -227,3 +227,10 @@ fn follower_lease_rejects_a_stale_term_instead_of_aborting() {
     assert!(lease.in_lease(7, 120));
     assert_eq!(lease.max_met_epoch_id(7), 90);
 }
+
+#[test]
+fn a_restarted_follower_holds_its_lease_before_the_first_reset() {
+    let lease = FollowerLease::new(2, 100, 100, 1_000);
+    assert!(lease.in_lease(5, 1_050));
+    assert!(!lease.in_lease(5, 1_100));
+}

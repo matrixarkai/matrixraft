@@ -474,11 +474,14 @@ where
 
         let was_leader = self.role == Some(StateRole::Leader);
         let is_leader = status.role == StateRole::Leader;
-        if was_leader && !is_leader {
-            self.fsm.on_leader_stop(self.term)?;
+        // Statuses are sampled, so a leader can be voted out and back in between two of
+        // them. A new term is a new term of office: close the old one first.
+        let new_office = was_leader && is_leader && old_term != status.term;
+        if was_leader && (!is_leader || new_office) {
+            self.fsm.on_leader_stop(old_term)?;
             report.leader_stopped = true;
         }
-        if !was_leader && is_leader {
+        if is_leader && (!was_leader || new_office) {
             self.fsm.on_leader_start(status.term)?;
             report.leader_started = true;
         }
