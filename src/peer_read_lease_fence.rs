@@ -204,7 +204,6 @@ impl DurablePeer {
             || self.raw.raft.lead_transferee.is_some()
             || self.drain_through.is_some()
             || !self.raw.raft.commit_to_current_term()
-            || self.applied_index() < self.commit_index()
         {
             return Err(invalid(
                 "read lease requires stable current-term leadership",

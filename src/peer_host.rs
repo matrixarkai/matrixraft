@@ -96,6 +96,8 @@ struct Group {
     active: AtomicBool,
     tick_pending: AtomicBool,
     failure: Mutex<Option<RaftError>>,
+    /// Set only by a failure, not by removal or host shutdown.
+    faulted: Mutex<Option<RaftError>>,
     core: Mutex<Option<Core>>,
 }
 
@@ -128,6 +130,10 @@ impl Group {
     }
 
     fn fail(&self, core: &mut Core, error: RaftError) {
+        self.faulted
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| error.clone());
         self.close_admission(error);
         core.peer.stop();
     }
@@ -242,6 +248,13 @@ impl PeerHostHandle {
         self.group.key
     }
 
+    /// The error that fenced this registration, or `None` if it is healthy or was only
+    /// removed. An idle group is otherwise silent about a failed callback, so poll this
+    /// to find replicas that need replacing.
+    pub fn failure(&self) -> Option<RaftError> {
+        self.group.faulted.lock().unwrap().clone()
+    }
+
     /// Queue one bounded command. `bytes` charges the worker's batch budget;
     /// queue depth bounds command count, not memory retained by host closures.
     /// Refusal occurs before the command runs. A successful enqueue is not a
@@ -329,6 +342,7 @@ impl PeerHost {
             active: AtomicBool::new(true),
             tick_pending: AtomicBool::new(false),
             failure: Mutex::new(None),
+            faulted: Mutex::new(None),
             core: Mutex::new(Some(Core {
                 peer,
                 ready,
