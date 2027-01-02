@@ -4208,19 +4208,18 @@ impl DurablePeer {
         if self.transfer_timeout_tick.is_some() || previous.is_some() {
             self.raw.raft.election_elapsed = election_elapsed;
         }
-        if self.transfer_timeout_tick.is_some() {
-            if previous != Some(target)
+        if self.transfer_timeout_tick.is_some()
+            && (previous != Some(target)
                 || self
                     .transfer_clock
                     .as_ref()
-                    .is_none_or(|clock| clock.term != self.term() || clock.target != target)
-            {
-                self.transfer_clock = Some(TransferClock {
-                    term: self.term(),
-                    target,
-                    elapsed: 0,
-                });
-            }
+                    .is_none_or(|clock| clock.term != self.term() || clock.target != target))
+        {
+            self.transfer_clock = Some(TransferClock {
+                term: self.term(),
+                target,
+                elapsed: 0,
+            });
         }
         Ok(())
     }
