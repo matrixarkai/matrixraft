@@ -303,10 +303,12 @@ impl DurablePeer {
             return Err(RaftError::NotLeader(self.node_id()));
         }
         if self.read_lease_fence.blocks_membership_change() {
-            return Err(invalid(
+            self.read_lease_fence.pause_renewals();
+            return Err(busy(
                 "membership change waits for the read lease grant to expire",
             ));
         }
+        self.read_lease_fence.resume_renewals();
         if self.store.cache.enabled()
             && self
                 .store

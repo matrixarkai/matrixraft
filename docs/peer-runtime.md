@@ -1434,7 +1434,15 @@ Only data leaders serve lease reads. A voting witness can grant the election
 fence. A nonvoting witness or learner cannot count toward the grant quorum.
 Joint configurations use fresh quorum reads. A leader waits for its local
 grant to expire before proposing a membership change. The granting voters
-also defer competing votes and forced campaigns until their grants expire.
+also defer competing votes, forced campaigns, and leadership handoffs until
+their grants expire.
+
+`transfer_leadership` and membership changes return `RaftError::Busy` while a
+grant is outstanding, and stop further renewals for long enough to retry:
+`begin_read_lease` also returns `Busy` until one second after the grant ends.
+The confirmed lease keeps serving reads until its own deadline. Retry after the
+grant has run out; a handoff waits a further 250 milliseconds because voters
+start their grants when the request reaches them.
 
 The first grant syncs a marker beside each granting peer's WAL. Keep the marker
 with the WAL on restart or when moving storage. On reopen, the peer observes a

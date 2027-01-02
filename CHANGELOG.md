@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Naming a new target for a pending durable peer leadership transfer no longer
+  restarts the leader's quorum check.
+- `DurablePeer::transfer_leadership` returns `RaftError::Busy` while a read
+  lease grant is outstanding instead of accepting a handoff the voters ignore,
+  and a membership change refused for the same reason is now `Busy` too. Either
+  refusal pauses lease renewal so that a retry can succeed.
 - Durable-peer checkpoint and flushed-log recycling byte budgets accept every
   nonzero `u64` value. Budgets above 512 MiB no longer fail validation; journal
   capacity, segment geometry, and checkpoint payload limits remain unchanged.

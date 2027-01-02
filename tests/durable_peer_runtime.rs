@@ -998,8 +998,11 @@ fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
     pump(&mut group, &mut applied, None);
     assert_eq!(applied[&3].last().unwrap().1, b"replicated");
     let term = group[&3].term();
-    group.get_mut(&1).unwrap().transfer_leadership(3).unwrap();
-    assert!(group[&1].read_lease_position().unwrap().is_none());
+    // Voters ignore a handoff under a live grant, so the leader says so.
+    assert!(matches!(
+        group.get_mut(&1).unwrap().transfer_leadership(3),
+        Err(RaftError::Busy(_))
+    ));
     pump(&mut group, &mut applied, None);
     assert!(group[&1].is_leader());
     assert_eq!(group[&3].term(), term);
@@ -1008,6 +1011,67 @@ fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
     pump(&mut group, &mut applied, Some(1));
     assert!(!group[&2].is_leader());
     assert_eq!(group[&3].term(), term);
+}
+
+#[test]
+fn a_refused_handoff_pauses_renewal_until_the_retry_succeeds() {
+    use std::time::Duration;
+
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    let hold = Duration::from_millis(400);
+    let packets = group.get_mut(&1).unwrap().begin_read_lease(hold).unwrap();
+    for packet in packets {
+        group
+            .get_mut(&packet.to)
+            .unwrap()
+            .step_owned(packet.bytes)
+            .unwrap();
+    }
+    pump(&mut group, &mut applied, None);
+
+    let leader = group.get_mut(&1).unwrap();
+    assert!(matches!(
+        leader.transfer_leadership(3),
+        Err(RaftError::Busy(_))
+    ));
+    // Reads under the confirmed lease go on, but it can no longer be extended.
+    assert!(leader.read_lease_position().unwrap().is_some());
+    assert!(matches!(
+        leader.begin_read_lease(hold),
+        Err(RaftError::Busy(_))
+    ));
+
+    std::thread::sleep(hold + Duration::from_millis(300));
+    group.get_mut(&1).unwrap().transfer_leadership(3).unwrap();
+    pump(&mut group, &mut applied, None);
+    assert!(group[&3].is_leader());
+}
+
+#[test]
+fn retargeting_a_transfer_does_not_keep_a_cut_off_leader_in_office() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    let leader = group.get_mut(&1).unwrap();
+    // Nothing is delivered from here on. A caller keeps choosing the other voter.
+    for round in 0..60 {
+        if !leader.is_leader() {
+            break;
+        }
+        if round % 4 == 0 {
+            let target = if round % 8 == 0 { 2 } else { 3 };
+            leader.transfer_leadership(target).unwrap();
+        }
+        leader.tick().unwrap();
+        leader.process_ready(|_, _| Ok(())).unwrap();
+    }
+    assert!(!leader.is_leader());
 }
 
 #[test]
