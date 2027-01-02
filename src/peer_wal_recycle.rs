@@ -16,7 +16,6 @@ impl DurablePeer {
             || self.drain_through.is_some()
             || !self.application_settled()
             || self.has_ready()
-            || !self.pending_reads.is_empty()
             || self.pending_restore.is_some()
         {
             return Ok(());
@@ -258,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_quorum_reads_postpone_recycling_until_released() {
+    fn outstanding_reads_do_not_hold_back_recycling() {
         let _fixture = PROCESS_FIXTURE.read().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut peer = leader(&options(dir.path().join("peer.wal")), tuning(false));
@@ -267,10 +266,9 @@ mod tests {
         settle(&mut peer);
         peer.set_flushed_index(peer.applied_index()).unwrap();
         settle(&mut peer);
-        assert_eq!(peer.store.first_index().unwrap(), 1);
-        assert!(peer.poll_read(read).unwrap());
-        settle(&mut peer);
         assert_eq!(peer.store.first_index().unwrap(), peer.applied_index() + 1);
+        // The confirmation the token already holds survives the journal replacement.
+        assert!(peer.poll_read(read).unwrap());
     }
 
     #[test]
@@ -281,8 +279,9 @@ mod tests {
         write(&mut peer, 20);
         let floor = peer.applied_index();
         peer.set_flushed_index(floor).unwrap();
-        let read = peer.begin_read().unwrap();
-        settle(&mut peer);
+        // An accepted proposal that has not been through Ready keeps the peer unsettled.
+        peer.propose(vec![0; 256]).unwrap();
+        assert!(peer.has_ready());
         let before = (
             peer.journal.length,
             peer.journal.recycle_base,
@@ -301,7 +300,7 @@ mod tests {
         );
         assert!(!peer.failed);
         assert!(peer.trim_log_to(floor).is_err());
-        assert!(peer.poll_read(read).unwrap());
+        settle(&mut peer);
         peer.trim_log_to_inner(floor, true).unwrap();
         assert_eq!(peer.store.first_index().unwrap(), floor + 1);
     }
