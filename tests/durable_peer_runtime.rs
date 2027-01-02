@@ -1987,6 +1987,79 @@ fn durable_read_completions_resume_replication_to_a_lagging_voter() {
 }
 
 #[test]
+fn durable_reads_keep_a_lagging_voter_advancing_while_writes_continue() {
+    let dir = Directory::new();
+    let mut group = peers(&dir);
+    let mut applied = Applied::new();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    pump(&mut group, &mut applied, None);
+    for value in 0..20u8 {
+        group.get_mut(&1).unwrap().propose(vec![value; 64]).unwrap();
+        pump(&mut group, &mut applied, Some(3));
+    }
+    group
+        .get_mut(&1)
+        .unwrap()
+        .enable_async_log_reads(8)
+        .unwrap();
+    let behind = group.get(&1).unwrap().commit_index();
+    assert!(group.get(&3).unwrap().commit_index() < behind);
+
+    // Every read completes only after the leader has persisted one more entry, as
+    // it does when a busy group hands journal reads to another thread.
+    for value in 0..20u8 {
+        group.get_mut(&1).unwrap().tick().unwrap();
+        exchange(&mut group, &mut applied);
+        let tasks = group.get_mut(&1).unwrap().take_log_read_tasks().unwrap();
+        let completions: Vec<_> = tasks.into_iter().map(|task| task.execute()).collect();
+        group.get_mut(&1).unwrap().propose(vec![value; 64]).unwrap();
+        exchange(&mut group, &mut applied);
+        for completion in completions {
+            group
+                .get_mut(&1)
+                .unwrap()
+                .complete_log_read(completion)
+                .unwrap();
+        }
+        exchange(&mut group, &mut applied);
+    }
+    assert!(
+        group.get(&3).unwrap().commit_index() >= behind,
+        "lagging voter stopped at {} of {behind}",
+        group.get(&3).unwrap().commit_index()
+    );
+}
+
+/// One round of Ready processing and delivery, leaving log reads to the caller.
+fn exchange(peers: &mut BTreeMap<u64, DurablePeer>, applied: &mut Applied) {
+    for _ in 0..4 {
+        let mut packets = Vec::new();
+        for (&id, peer) in peers.iter_mut() {
+            packets.extend(
+                peer.process_ready(|log, payload| {
+                    applied
+                        .entry(id)
+                        .or_default()
+                        .push((log.index, payload.to_vec()));
+                    Ok(())
+                })
+                .unwrap(),
+            );
+        }
+        if packets.is_empty() {
+            return;
+        }
+        for packet in packets {
+            peers
+                .get_mut(&packet.to)
+                .unwrap()
+                .step(&packet.bytes)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn bounded_journal_reads_resume_until_a_lagging_voter_is_current() {
     for cache in [None, Some(512)] {
         for limit in [1, 3] {
