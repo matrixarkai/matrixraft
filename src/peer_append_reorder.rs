@@ -36,6 +36,7 @@ impl AppendReorderTuning {
 struct Held {
     message: Message,
     bytes: u64,
+    arrived: Instant,
 }
 struct Window {
     tuning: AppendReorderTuning,
@@ -111,7 +112,18 @@ impl Queue {
         }
         window.started.get_or_insert(now);
         window.bytes = window.bytes - old_bytes + bytes;
-        window.held.insert(message.index, Held { message, bytes });
+        let arrived = window
+            .held
+            .get(&message.index)
+            .map_or(now, |old| old.arrived);
+        window.held.insert(
+            message.index,
+            Held {
+                message,
+                bytes,
+                arrived,
+            },
+        );
         None
     }
     pub(super) fn take_ready(&mut self, last_index: u64) -> Option<Message> {
@@ -121,8 +133,10 @@ impl Queue {
         }
         let (_, held) = window.held.pop_first().unwrap();
         window.bytes -= held.bytes;
-        if window.held.is_empty() {
-            window.started = None;
+        // The deadline belongs to whatever has waited longest of what is left, not to a
+        // message already delivered.
+        if window.started == Some(held.arrived) {
+            window.started = window.held.values().map(|held| held.arrived).min();
         }
         Some(held.message)
     }
@@ -309,5 +323,17 @@ mod tests {
         assert_eq!(queue.take_one_and_clear().unwrap().index, 5);
         assert!(queue.take_ready(100).is_none());
         assert_eq!(queue.0.as_ref().unwrap().bytes, 0);
+    }
+    #[test]
+    fn delivering_the_oldest_message_moves_the_deadline_to_the_next() {
+        let tuning = AppendReorderTuning::default();
+        let mut queue = queue(tuning);
+        let start = Instant::now();
+        let later = start + tuning.max_delay * 3 / 4;
+        assert!(queue.hold(message(3), start).is_none());
+        assert!(queue.hold(message(9), later).is_none());
+        assert_eq!(queue.take_ready(3).unwrap().index, 3);
+        assert!(!queue.expired(start + tuning.max_delay));
+        assert!(queue.expired(later + tuning.max_delay));
     }
 }

@@ -277,3 +277,22 @@ fn matrixraft_fsm_runtime_binding_invokes_hooks_from_status_and_membership_chang
     assert!(closed.following_stopped);
     assert!(binding.fsm().closed);
 }
+
+#[test]
+fn a_new_term_between_two_leader_samples_restarts_the_term_of_office() {
+    let mut binding = MatrixRaftFsmRuntimeBinding::new(CompatFsm::default());
+    let members = vec![node(1), node(2), node(3)];
+    binding
+        .observe_status(&status(StateRole::Leader, 4, Some(1)), members.clone())
+        .expect("leader");
+    // Voted out and back in before the next sample.
+    let report = binding
+        .observe_status(&status(StateRole::Leader, 6, Some(1)), members)
+        .expect("leader again");
+    assert!(report.leader_stopped);
+    assert!(report.leader_started);
+    assert_eq!(
+        binding.fsm().events,
+        vec!["leader_start:4", "leader_stop:4", "leader_start:6"]
+    );
+}

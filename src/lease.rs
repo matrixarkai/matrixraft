@@ -322,8 +322,10 @@ impl FollowerLease {
     }
 
     pub fn in_lease(&self, term: Term, now_ms: u64) -> bool {
-        // Not in lease for a term that is not the current one.
-        if term != self.current_term {
+        // Not in lease for a term that is not the current one. Before the first reset no
+        // term is current, and the hold assumed across a restart covers whichever the
+        // node recovered.
+        if self.current_term != 0 && term != self.current_term {
             return false;
         }
         self.received_lease_end_ms
