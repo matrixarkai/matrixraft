@@ -483,6 +483,7 @@ impl DurablePeer {
         self.store.wl().set_conf_state(conf);
         self.append_reorder.clear();
         if !local_voter && self.raw.raft.state != StateRole::Follower {
+            self.hand_off_before_leaving();
             self.raw.raft.become_follower(self.term(), 0);
         }
         let progress = self.raw.raft.prs();
@@ -497,6 +498,69 @@ impl DurablePeer {
         }
         if let Some(tracker) = &mut self.proposal_receipts {
             tracker.membership_applied(entry, automatic_joint, change.changes.is_empty());
+        }
+        Ok(())
+    }
+
+    /// A leader that has been removed asks the most caught-up voter to campaign at once,
+    /// so the group does not wait out an election timeout. Best effort: a voter that is
+    /// behind the commit position or cannot be reached leaves the normal election to act.
+    fn hand_off_before_leaving(&mut self) {
+        let Some(target) = self.closest_follower() else {
+            return;
+        };
+        let committed = self.raw.raft.raft_log.committed;
+        if self
+            .raw
+            .raft
+            .prs()
+            .get(target)
+            .is_none_or(|progress| progress.matched < committed)
+        {
+            return;
+        }
+        let mut message = Message::default();
+        message.set_msg_type(MessageType::MsgTimeoutNow);
+        message.to = target;
+        message.from = self.node_id();
+        message.term = self.term();
+        self.raw.raft.msgs.push(message);
+    }
+
+    /// Whether a committed membership change is still waiting to be applied here.
+    pub(super) fn membership_change_unapplied(&self) -> Result<bool, RaftError> {
+        let log = &self.raw.raft.raft_log;
+        if log.applied >= log.committed {
+            return Ok(false);
+        }
+        let entries = log
+            .slice(
+                log.applied + 1,
+                log.committed + 1,
+                None,
+                raft_core::GetEntriesContext::empty(false),
+            )
+            .map_err(storage_error)?;
+        Ok(entries.iter().any(|entry| {
+            matches!(
+                entry.get_entry_type(),
+                EntryType::EntryConfChange | EntryType::EntryConfChangeV2
+            )
+        }))
+    }
+
+    /// Act on a held request once the change it waited for is applied. A request from a
+    /// term that has passed is dropped.
+    pub(super) fn release_held_handoff(&mut self) -> Result<(), RaftError> {
+        let Some(term) = self.held_handoff.as_ref().map(|message| message.term) else {
+            return Ok(());
+        };
+        if term != self.term() {
+            self.held_handoff = None;
+        } else if !self.membership_change_unapplied()? {
+            if let Some(message) = self.held_handoff.take() {
+                self.raw.step(message).map_err(invalid)?;
+            }
         }
         Ok(())
     }

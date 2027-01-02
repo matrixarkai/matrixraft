@@ -2060,6 +2060,25 @@ fn removed_leader_cannot_resume_writes_or_elect_itself() {
 }
 
 #[test]
+fn a_removed_leader_hands_off_without_waiting_for_an_election_timeout() {
+    let mut c = Cluster::new();
+    c.write(1, 11);
+    c.add_caught_up_learner();
+    c.change(1, MembershipChange::Promote(4));
+    c.change(1, MembershipChange::LeaveJoint);
+    c.change(1, MembershipChange::Remove(1));
+    c.change(1, MembershipChange::LeaveJoint);
+    // Delivery only: no peer's election clock advances.
+    c.pump();
+    assert!(!c.peers[&1].is_leader());
+    let leader = [2, 3, 4]
+        .into_iter()
+        .find(|id| c.peers[id].is_leader())
+        .expect("a remaining voter took over");
+    c.write(leader, 22);
+}
+
+#[test]
 fn committed_membership_invalidates_previous_read_confirmation() {
     let mut c = Cluster::new();
     c.write(1, 11);

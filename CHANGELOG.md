@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A durable peer asked to take over before it has applied a committed membership
+  change holds the request until it has, instead of dropping it.
+- A durable peer leader that applies its own removal asks the most caught-up
+  voter to campaign before stepping down, instead of leaving the group to wait
+  for an election timeout.
 - Durable-peer checkpoint and flushed-log recycling byte budgets accept every
   nonzero `u64` value. Budgets above 512 MiB no longer fail validation; journal
   capacity, segment geometry, and checkpoint payload limits remain unchanged.
