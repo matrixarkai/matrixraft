@@ -3258,6 +3258,8 @@ pub struct DurablePeer {
     failed: bool,
     /// The first error that fenced this peer, kept for whoever looks afterwards.
     failure: Option<String>,
+    /// A request to take over that arrived ahead of a committed membership change.
+    held_handoff: Option<Message>,
     stopped: bool,
     drain_through: Option<u64>,
     read_sequence: u64,
@@ -3632,6 +3634,7 @@ impl DurablePeer {
             journal,
             failed: false,
             failure: None,
+            held_handoff: None,
             stopped: false,
             drain_through: None,
             read_sequence: 0,
@@ -5300,6 +5303,13 @@ impl DurablePeer {
         {
             return self.store.cache.check();
         }
+        // The core refuses to campaign over a committed membership change it has not
+        // applied, and the sender asks once. The request usually travels with the commit
+        // that it depends on, so hold it until this peer has applied that far.
+        if kind == MessageType::MsgTimeoutNow && self.membership_change_unapplied()? {
+            self.held_handoff = Some(message);
+            return self.store.cache.check();
+        }
         self.retire_application_snapshot_request(&message);
         let response = matches!(
             kind,
@@ -5965,6 +5975,7 @@ impl DurablePeer {
             self.settle_witness_commit();
             self.schedule_automatic_promotion()?;
             self.dispatch_deferred_reads()?;
+            self.release_held_handoff()?;
             if !self.raw.has_ready() {
                 if !restore_attempted {
                     self.attempt_restore(restore)?;
