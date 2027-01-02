@@ -108,6 +108,10 @@ pub use membership::{MembershipChange, MembershipState};
 pub use membership_roles::{PeerRole, PeerRoles};
 
 const LIMIT: usize = 8 * 1024 * 1024;
+/// Journal space kept back from proposals. An append that does not fit fences the peer,
+/// so the room covers what consensus itself still has to write: elections, commit
+/// positions, configuration changes, and whatever followers are sent before a trim.
+const JOURNAL_HEADROOM: u64 = 64 * 1024 * 1024;
 /// Maximum application checkpoint size. Transfers and WAL records are segmented.
 pub const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 /// Bound for the streaming file checkpoint API, independent of the inline API.
@@ -958,6 +962,20 @@ fn busy(s: impl ToString) -> RaftError {
     RaftError::Busy(s.to_string())
 }
 impl DurablePeer {
+    fn require_journal_room(&self, added: usize) -> Result<(), RaftError> {
+        // Uncommitted entries may not have reached the journal yet.
+        let projected = self
+            .journal
+            .length
+            .saturating_add(self.raw.raft.uncommitted_size() as u64)
+            .saturating_add(added as u64);
+        if projected > self.journal_high_water {
+            return Err(busy(
+                "peer journal is near capacity; checkpoint or trim the log",
+            ));
+        }
+        Ok(())
+    }
     /// A rejected proposal leaves the core's uncommitted accounting unchanged,
     /// so a drop that would have exceeded the budget is a full budget, which
     /// frees as entries commit. Any other core refusal stays an invalid request.
@@ -3253,6 +3271,8 @@ pub struct DurablePeer {
     store: PeerStorage,
     journal: Journal,
     failed: bool,
+    /// Proposals are refused beyond this many journal bytes. A test lowers it.
+    journal_high_water: u64,
     stopped: bool,
     drain_through: Option<u64>,
     read_sequence: u64,
@@ -3624,6 +3644,7 @@ impl DurablePeer {
             options,
             raw,
             store,
+            journal_high_water: journal.file.limit() - JOURNAL_HEADROOM,
             journal,
             failed: false,
             stopped: false,
@@ -4324,6 +4345,7 @@ impl DurablePeer {
         if self.raw.raft.lead_transferee.is_some() {
             return Err(busy("leadership transfer is in progress"));
         }
+        self.require_journal_room(payload.len())?;
         let before = self.raw.raft.raft_log.last_index();
         let context = options.context();
         let raft = &mut self.raw.raft;
@@ -4441,6 +4463,7 @@ impl DurablePeer {
             .checked_add(payloads.len() as u64)
             .ok_or_else(|| invalid("peer proposal index exceeds limit"))?;
         let batch_bytes = payloads.iter().map(Vec::len).sum::<usize>();
+        self.require_journal_room(batch_bytes)?;
         let entries = payloads
             .into_iter()
             .map(|data| Entry {

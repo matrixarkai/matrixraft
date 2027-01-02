@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A durable peer refuses proposals with `RaftError::Busy` within 64 MiB of its
+  journal capacity, instead of accepting writes until an append fails and fences
+  the peer.
 - Durable-peer checkpoint and flushed-log recycling byte budgets accept every
   nonzero `u64` value. Budgets above 512 MiB no longer fail validation; journal
   capacity, segment geometry, and checkpoint payload limits remain unchanged.

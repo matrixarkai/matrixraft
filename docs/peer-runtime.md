@@ -1336,6 +1336,12 @@ the threshold; changing or disabling this tuning on reopen changes no wire forma
 Zero-filled spare capacity is not charged. A marker trim does not satisfy the
 separate byte policy for capturing real application images.
 
+Proposals stop 64 MiB short of a layout's capacity and return
+`RaftError::Busy`, because an append that does not fit fences the peer. Reads,
+elections, and catch-up continue, and a checkpoint or trim makes room again.
+A replica that holds the retention boundary back can keep writes refused until
+its inactivity window expires, so configure one where that matters.
+
 This policy is not a disk quota. With either layout, recycling still
 rewrites the retained suffix through atomic checkpoint replacement, with its
 normal durability barrier and directory sync. It can block the worker performing

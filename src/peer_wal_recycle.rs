@@ -78,6 +78,31 @@ mod tests {
     }
 
     #[test]
+    fn a_journal_near_capacity_refuses_writes_until_it_is_trimmed() {
+        let _fixture = PROCESS_FIXTURE.read().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut peer = leader(&options(dir.path().join("peer.wal")), PeerTuning::default());
+        assert_eq!(peer.journal_high_water, WAL_LIMIT - JOURNAL_HEADROOM);
+        write(&mut peer, 20);
+        peer.journal_high_water = peer.journal.length;
+        assert!(matches!(
+            peer.propose(vec![1; 256]),
+            Err(RaftError::Busy(_))
+        ));
+        assert!(matches!(
+            peer.propose_batch(vec![vec![1; 256]]),
+            Err(RaftError::Busy(_))
+        ));
+        // Refusing left the peer healthy, and a trim makes room again.
+        let floor = peer.applied_index();
+        peer.set_flushed_index(floor).unwrap();
+        settle(&mut peer);
+        peer.trim_log_to(floor).unwrap();
+        write(&mut peer, 1);
+        assert_eq!(peer.applied_index(), floor + 1);
+    }
+
+    #[test]
     fn zero_recycle_threshold_is_refused_before_storage() {
         let _fixture = PROCESS_FIXTURE.read().unwrap();
         let dir = tempfile::tempdir().unwrap();
