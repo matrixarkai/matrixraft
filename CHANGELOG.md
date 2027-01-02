@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The state machine runtime hooks report a leader stop and start when the term
+  changes while the node remains leader between two status samples.
+- `FollowerLease` applies the hold assumed across a restart before the first
+  `reset`.
+- The append reorder window's deadline follows the oldest message still held,
+  so delivering earlier messages no longer expires newer ones early.
 - Durable-peer checkpoint and flushed-log recycling byte budgets accept every
   nonzero `u64` value. Budgets above 512 MiB no longer fail validation; journal
   capacity, segment geometry, and checkpoint payload limits remain unchanged.
