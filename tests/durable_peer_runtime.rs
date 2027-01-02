@@ -1011,6 +1011,54 @@ fn recovered_read_lease_fence_blocks_elections_but_allows_replication() {
 }
 
 #[test]
+fn a_read_lease_renews_while_application_trails_commit() {
+    use std::time::Duration;
+
+    let dir = Directory::new();
+    let tuning = PeerTuning {
+        max_inflight_apply_tasks: Some(1),
+        ..PeerTuning::default()
+    };
+    let mut group: BTreeMap<_, _> = (1..=3)
+        .map(|id| {
+            let options = dir.options(id, vec![1, 2, 3]);
+            (id, DurablePeer::open_with_tuning(options, tuning).unwrap())
+        })
+        .collect();
+    group.get_mut(&1).unwrap().campaign().unwrap();
+    let mut proposed = false;
+    // Deliver everything, and never run the application tasks.
+    for _ in 0..20 {
+        let mut packets = Vec::new();
+        for peer in group.values_mut() {
+            packets.extend(
+                peer.process_ready_async_apply(|_, _, _| unreachable!("nothing to restore"))
+                    .unwrap(),
+            );
+        }
+        for packet in packets {
+            group
+                .get_mut(&packet.to)
+                .unwrap()
+                .step(&packet.bytes)
+                .unwrap();
+        }
+        let leader = group.get_mut(&1).unwrap();
+        if !proposed && leader.is_leader() {
+            leader.propose(vec![7; 64]).unwrap();
+            proposed = true;
+        }
+    }
+    let leader = group.get_mut(&1).unwrap();
+    assert!(leader.applied_index() < leader.commit_index());
+
+    let packets = leader.begin_read_lease(Duration::from_millis(500)).unwrap();
+    assert!(!packets.is_empty());
+    // A read still waits for application.
+    assert!(leader.read_lease_position().unwrap().is_none());
+}
+
+#[test]
 fn a_heartbeat_publishes_a_deferred_commit_to_idle_followers() {
     let dir = Directory::new();
     let mut group = peers(&dir);

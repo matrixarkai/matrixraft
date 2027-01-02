@@ -409,7 +409,13 @@ fn callback_failure_is_fenced_without_losing_the_shared_worker() {
             discard(),
         )
         .unwrap();
-    eventually(|| matches!(failed.submit(1, |_| Ok(())), Err(RaftError::Storage(_))));
+    // Nothing has to be submitted to learn that the group failed.
+    eventually(|| matches!(failed.failure(), Some(RaftError::Storage(_))));
+    assert!(healthy.failure().is_none());
+    assert!(matches!(
+        failed.submit(1, |_| Ok(())),
+        Err(RaftError::Storage(_))
+    ));
     assert_eq!(
         healthy
             .submit(1, |peer| Ok(peer.node_id()))

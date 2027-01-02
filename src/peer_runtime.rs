@@ -3603,6 +3603,11 @@ impl DurablePeer {
             .roles
             .as_ref()
             .map_or_else(BTreeSet::new, |roles| roles.witnesses.clone());
+        // Without the quorum check nothing ever forgets that a voter once answered, so a
+        // dead data voter would keep the witness out of the commit quorum for good.
+        if !witnesses.is_empty() && !tuning.check_quorum {
+            return Err(invalid("a group with a witness requires check_quorum"));
+        }
         let mut peer = Self {
             wal_recycle_after_bytes: tuning.wal_recycle_after_bytes,
             compact_commit_watermarks: tuning.compact_commit_watermarks,
