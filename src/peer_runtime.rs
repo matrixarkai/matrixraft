@@ -4189,12 +4189,26 @@ impl DurablePeer {
                 "leadership transfer requires another committed voter",
             ));
         }
+        // Voters ignore the handoff while a grant is outstanding, and the core sends it
+        // only once. Refuse it so that the caller knows to try again.
+        if self.read_lease_fence.blocks_handoff()? {
+            self.read_lease_fence.pause_renewals();
+            return Err(busy(
+                "leadership transfer waits for the read lease grant to expire",
+            ));
+        }
+        self.read_lease_fence.resume_renewals();
         let previous = self.raw.raft.lead_transferee;
         let election_elapsed = self.raw.raft.election_elapsed;
         self.raw.transfer_leader(target);
-        if self.transfer_timeout_tick.is_some() {
-            // A new handoff must not restart the independent quorum-check clock.
+        // A new handoff must not restart the independent quorum-check clock, and
+        // naming another target for a pending one must not either: the core restarts
+        // it each time, so a caller alternating targets would keep a cut-off leader in
+        // office.
+        if self.transfer_timeout_tick.is_some() || previous.is_some() {
             self.raw.raft.election_elapsed = election_elapsed;
+        }
+        if self.transfer_timeout_tick.is_some() {
             if previous != Some(target)
                 || self
                     .transfer_clock

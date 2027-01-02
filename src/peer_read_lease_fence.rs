@@ -4,6 +4,9 @@ use super::*;
 use std::time::Duration;
 
 const MAX_GRANT: Duration = Duration::from_secs(1);
+/// Voters start their grants when the request arrives, so theirs end slightly after
+/// the leader's own. A handoff waits this long past the local grant.
+const VOTER_EXPIRY_MARGIN: Duration = Duration::from_millis(250);
 pub(super) const PACKET_VERSION: u32 = 9;
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -61,6 +64,10 @@ pub(super) struct Fence {
     confirmed: Option<ConfirmedLease>,
     reply: Option<PeerPacket>,
     last_granted: Option<(u64, u64, u64)>,
+    /// When the newest grant made or recovered here ends.
+    grant_end: Option<Duration>,
+    /// No new acquisition starts before this, so that a refused change can proceed.
+    renewals_paused_until: Option<Duration>,
 }
 
 impl Fence {
@@ -77,6 +84,8 @@ impl Fence {
         };
         Ok(Self {
             deadline,
+            grant_end: deadline,
+            renewals_paused_until: None,
             owner: None,
             marker_synced: false,
             nonce: 0,
@@ -129,6 +138,7 @@ impl Fence {
         } else {
             deadline
         });
+        self.grant_end = self.deadline;
         self.owner = Some(owner);
         Ok(true)
     }
@@ -144,6 +154,33 @@ impl Fence {
     pub(super) fn blocks_membership_change(&self) -> bool {
         self.deadline
             .is_some_and(|deadline| boot_elapsed().map_or(true, |now| now < deadline))
+    }
+
+    /// Whether a voter may still hold a grant that would make it ignore a handoff.
+    pub(super) fn blocks_handoff(&self) -> Result<bool, RaftError> {
+        let Some(end) = self.grant_end else {
+            return Ok(false);
+        };
+        Ok(boot_elapsed()? < end.saturating_add(VOTER_EXPIRY_MARGIN))
+    }
+
+    /// Stop renewing so that the outstanding grants run out. The confirmed lease
+    /// keeps serving reads until its own deadline, which the grants still cover.
+    /// The pause outlasts the grant long enough for the caller to try again.
+    pub(super) fn pause_renewals(&mut self) {
+        self.acquisition = None;
+        self.renewals_paused_until = self.grant_end.map(|end| end.saturating_add(MAX_GRANT));
+    }
+
+    pub(super) fn resume_renewals(&mut self) {
+        self.renewals_paused_until = None;
+    }
+
+    fn renewals_paused(&self) -> Result<bool, RaftError> {
+        let Some(until) = self.renewals_paused_until else {
+            return Ok(false);
+        };
+        Ok(boot_elapsed()? < until)
     }
 
     pub(super) fn invalidate_acquisition(&mut self) {
@@ -212,6 +249,11 @@ impl DurablePeer {
         }
         if hold < Duration::from_millis(1) || hold > MAX_GRANT {
             return Err(invalid("read lease hold exceeds supported bounds"));
+        }
+        if self.read_lease_fence.renewals_paused()? {
+            return Err(busy(
+                "read lease renewal is paused for a leadership transfer or membership change",
+            ));
         }
         let term = self.term();
         let node = self.options.node_id;
