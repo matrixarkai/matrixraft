@@ -4489,7 +4489,6 @@ impl DurablePeer {
         self.healthy()?;
         if self.has_ready()
             || !self.application_settled()
-            || !self.pending_reads.is_empty()
             || self.pending_restore.is_some()
             || self.applied_index() == 0
         {
@@ -4523,7 +4522,6 @@ impl DurablePeer {
         if !self.checkpoint_policy.due()
             || !self.application_settled()
             || self.has_ready()
-            || !self.pending_reads.is_empty()
             || self.pending_restore.is_some()
             || self.recovering_membership
             || self.applied_index() == 0
@@ -4614,7 +4612,6 @@ impl DurablePeer {
         if data.len() > MAX_CHECKPOINT_BYTES
             || !self.application_settled()
             || self.has_ready()
-            || !self.pending_reads.is_empty()
             || self.pending_restore.is_some()
             || self.applied_index() == 0
         {

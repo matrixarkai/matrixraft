@@ -1138,7 +1138,7 @@ checksums and syncs the payload without borrowing the peer. The caller can conti
 processing peer traffic and applying writes while the worker runs.
 
 Return the `PreparedCheckpoint` to the originating peer and call
-`install_checkpoint` after draining ready work and pending reads. Installation
+`install_checkpoint` after draining ready work; reads may stay outstanding. Installation
 preserves all log entries after the captured position, including newer committed
 writes. A busy peer returns an error without consuming the prepared result; retry
 once settled. A result superseded by a newer checkpoint returns `false` and should
@@ -1323,7 +1323,10 @@ logical records, not manifests, spare capacity, or pinned old generations.
 `PeerTuning::wal_recycle_after_bytes` opts into automatic recycling after a logical
 WAL growth threshold (1 byte through `u64::MAX`). The default `None` leaves trimming
 manual. Ready processing and host ticks attempt a trim at settled boundaries;
-pending application work, recovery, quorum reads, and shutdown defer it. Hosts
+pending application work, recovery, and shutdown defer it. Outstanding quorum
+reads do not: a replacement leaves the applied position and every read
+confirmation as they were, so a peer that always has a read in flight still
+recycles. Hosts
 must still report genuinely durable application state with `set_flushed_index`.
 The trim cannot pass that floor or `replication_retention_index()`. Silent
 replicas continue to protect their history unless their configured inactivity
