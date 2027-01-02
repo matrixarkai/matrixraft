@@ -67,6 +67,9 @@ mod journal_file;
 mod read_deadlines;
 #[path = "peer_read_lease_fence.rs"]
 mod read_lease_fence;
+#[path = "peer_replica_progress.rs"]
+mod replica_progress;
+pub use replica_progress::{PeerReplicaProgress, PeerReplicaState};
 #[path = "peer_replica_retention.rs"]
 mod replica_retention;
 #[path = "peer_startup_hold.rs"]
@@ -3253,6 +3256,8 @@ pub struct DurablePeer {
     store: PeerStorage,
     journal: Journal,
     failed: bool,
+    /// The first error that fenced this peer, kept for whoever looks afterwards.
+    failure: Option<String>,
     stopped: bool,
     drain_through: Option<u64>,
     read_sequence: u64,
@@ -3415,7 +3420,7 @@ impl DurablePeer {
                 // Dropping a paused Ready abandons its in-memory continuation.
                 // Fence the group so it must recover from the journal.
                 for peer in peers {
-                    peer.failed = true;
+                    peer.fence("a Ready callback panicked");
                 }
                 results.clear();
                 std::panic::resume_unwind(panic)
@@ -3626,6 +3631,7 @@ impl DurablePeer {
             store,
             journal,
             failed: false,
+            failure: None,
             stopped: false,
             drain_through: None,
             read_sequence: 0,
@@ -3687,11 +3693,27 @@ impl DurablePeer {
         }
         Ok(())
     }
+    fn fence(&mut self, cause: impl std::fmt::Display) {
+        self.failed = true;
+        self.failure.get_or_insert_with(|| cause.to_string());
+    }
+    /// Why this peer stopped accepting work, or `None` while it is healthy. The first
+    /// cause is kept: later errors are consequences of it.
+    pub fn failure(&self) -> Option<String> {
+        self.failure.clone().or_else(|| {
+            self.store
+                .cache
+                .check()
+                .err()
+                .map(|error| error.to_string())
+        })
+    }
     fn storage_healthy(&self) -> Result<(), RaftError> {
         if self.failed {
-            Err(storage_error(
-                "peer failed; restart with a fresh application",
-            ))
+            Err(storage_error(format!(
+                "peer failed; restart with a fresh application (cause: {})",
+                self.failure.as_deref().unwrap_or("not recorded")
+            )))
         } else {
             self.store.cache.check()
         }
@@ -3896,7 +3918,7 @@ impl DurablePeer {
         record.flushed_index = index;
         record.flushed_membership = configuration;
         if let Err(error) = self.journal.append(&record) {
-            self.failed = true;
+            self.fence(&error);
             return Err(error);
         }
         self.journal.flushed_index = index;
@@ -4716,8 +4738,8 @@ impl DurablePeer {
                     .refresh_cache(&self.options, self.journal.length, true)?;
                 Ok(())
             });
-        if result.is_err() {
-            self.failed = true;
+        if let Err(error) = &result {
+            self.fence(error);
         } else if !deferred {
             // A trim is not an application image, so it neither resets the byte policy that
             // schedules real checkpoints nor answers a follower that is waiting for one.
@@ -5643,8 +5665,8 @@ impl DurablePeer {
         }
         .await;
         let result = self.store.cache.check().and(result);
-        if result.is_err() {
-            self.failed = true;
+        if let Err(error) = &result {
+            self.fence(error);
         } else if self.pending_restore.is_none()
             && self
                 .apply_pipeline

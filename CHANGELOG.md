@@ -20,6 +20,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `DurablePeer::replica_progress` reports each member's matched position, lag,
+  send state and recent activity on the leader.
+- `DurablePeer::failure` returns the first error that fenced a peer, and the
+  "peer failed" error now names it.
 - Linearizable follower reads via leader-confirmed ReadIndex forwarding
   (`MatrixRaftMultiRaftServer::forwarded_read_index_on_node` and
   `forwarded_read_index_for_group`). A follower read is forwarded to the group
