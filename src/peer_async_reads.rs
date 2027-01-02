@@ -192,7 +192,7 @@ impl DurablePeer {
         let entries = match entries {
             Ok(entries) => entries,
             Err(error) => {
-                self.failed = true;
+                self.fence(&error);
                 return Err(error);
             }
         };
@@ -208,7 +208,7 @@ impl DurablePeer {
                 .entries_sync(request.low, request.high, request.max)
                 .is_ok_and(|current| entries == current);
         if let Err(error) = self.store.cache.check() {
-            self.failed = true;
+            self.fence(&error);
             return Err(error);
         }
         if valid {
