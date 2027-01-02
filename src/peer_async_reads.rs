@@ -81,11 +81,12 @@ pub(super) fn fetch(
         high
     };
     if let Some(state) = guard.as_mut() {
-        if state
-            .ready
-            .as_ref()
-            .is_some_and(|(l, h, m, _)| (*l, *h, *m) == (low, high, max))
-        {
+        // A busy leader persists more entries while a read is away, so the core asks for a
+        // longer range when it resumes. A replication send may take the shorter prefix that
+        // was read; asking for the exact range again would never catch up with the writes.
+        if state.ready.as_ref().is_some_and(|(l, h, m, _)| {
+            (*l, *m) == (low, max) && (*h == high || (context.can_async() && *h < high))
+        }) {
             return Ok(state.ready.take().unwrap().3);
         }
         if context.can_async() {
