@@ -249,7 +249,7 @@ fn manual_publication_supersedes_due_work_without_canceling_a_newer_request() {
 }
 
 #[test]
-fn retrying_application_and_unpolled_reads_defer_due_work_without_extra_charges() {
+fn retrying_application_defers_due_work_and_unpolled_reads_do_not() {
     let dir = tempfile::tempdir().unwrap();
     let opts = options(dir.path(), "peer.wal");
     let mut peer = due_peer(opts.clone(), 1);
@@ -264,8 +264,7 @@ fn retrying_application_and_unpolled_reads_defer_due_work_without_extra_charges(
     assert_eq!(peer.applied_index(), position.index);
     let read = peer.begin_read().unwrap();
     peer.process_ready(|_, _| Ok(())).unwrap();
-    assert!(peer.prepare_checkpoint_if_due().unwrap().is_none());
-    assert!(peer.poll_read(read).unwrap());
+    // A confirmed read that nobody has polled holds back neither capture nor publication.
     let prepared = peer
         .prepare_checkpoint_if_due()
         .unwrap()
@@ -273,6 +272,7 @@ fn retrying_application_and_unpolled_reads_defer_due_work_without_extra_charges(
         .capture(&mut io::Cursor::new([7]), 1)
         .unwrap();
     assert!(peer.install_checkpoint(&prepared).unwrap());
+    assert!(peer.poll_read(read).unwrap());
     assert!(peer.prepare_checkpoint_if_due().unwrap().is_none());
 }
 
